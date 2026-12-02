@@ -9,7 +9,7 @@ import {
   githubHost,
   isGitHubRepositoryPath,
 } from "./detect.ts";
-import type { PlatformName, RepositoryIdentity } from "./detect.ts";
+import type { RepositoryIdentity } from "./detect.ts";
 import { PlatformError } from "./errors.ts";
 import { githubAdapter } from "./github/adapter.ts";
 import { capabilityFlags } from "./ports.ts";
@@ -93,31 +93,6 @@ export interface AdapterPorts {
 
 export type PlatformAdapter = (context: AdapterContext) => AdapterPorts;
 
-const adapters: Record<PlatformName, PlatformAdapter> = {
-  github: githubAdapter,
-};
-
-// Each platform's own rules for a repository identity given directly, matching
-// what detection accepts from a remote.
-const identityChecks: Record<
-  PlatformName,
-  (host: string, path: string) => RepositoryIdentity
-> = {
-  github(host, path) {
-    if (host.toLowerCase() !== githubHost) {
-      throw new PlatformError(
-        "unsupported",
-        "No platform adapter serves GitHub repositories on this host.",
-      );
-    }
-    checkOption(
-      isGitHubRepositoryPath(path),
-      "A GitHub repository path is exactly an owner and a name, such as owner/name.",
-    );
-    return { platform: "github", host: githubHost, path };
-  },
-};
-
 const defaultTimeoutMs = 30_000;
 // The longest delay a Node.js timer keeps; a longer one silently fires after 1 ms.
 const maxTimeoutMs = 2 ** 31 - 1;
@@ -163,8 +138,7 @@ export function connect(
     typeof repository === "string"
       ? detectPlatform(repository)
       : checkIdentity(repository);
-  const adapter = adapters[identity.platform];
-  return createConnection(identity, adapter, options);
+  return createConnection(identity, githubAdapter, options);
 }
 
 /** Wraps an adapter's ports in the shared layer. Exposed to tests, not to consumers. */
@@ -485,7 +459,7 @@ function guardAccess(
   });
 }
 
-// The identity's fields, read once, checked by its platform's rules.
+// The identity's fields, read once, checked against GitHub's host and path rules.
 function checkIdentity(identity: RepositoryIdentity): RepositoryIdentity {
   if (identity === null || typeof identity !== "object") {
     throw new PlatformError(
@@ -498,10 +472,7 @@ function checkIdentity(identity: RepositoryIdentity): RepositoryIdentity {
     ["platform", "host", "path"],
     "A repository identity is an object.",
   );
-  if (
-    typeof platform !== "string" ||
-    !Object.hasOwn(identityChecks, platform)
-  ) {
+  if (platform !== "github") {
     throw new PlatformError(
       "unsupported",
       "No platform adapter serves this repository identity.",
@@ -515,7 +486,17 @@ function checkIdentity(identity: RepositoryIdentity): RepositoryIdentity {
     typeof path === "string" && /^[^/\s]+(\/[^/\s]+)+$/.test(path),
     "A repository identity needs its full path, such as owner/name.",
   );
-  return identityChecks[platform as PlatformName](host, path);
+  if (host.toLowerCase() !== githubHost) {
+    throw new PlatformError(
+      "unsupported",
+      "No platform adapter serves GitHub repositories on this host.",
+    );
+  }
+  checkOption(
+    isGitHubRepositoryPath(path),
+    "A GitHub repository path is exactly an owner and a name, such as owner/name.",
+  );
+  return { platform, host: githubHost, path };
 }
 
 // A copy of the options, with copied section names, checked as read.
