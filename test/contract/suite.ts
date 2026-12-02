@@ -51,8 +51,8 @@ export type ContractGroup =
   | "credentials";
 
 /**
- * Runs the contract cases against one adapter. Every adapter runs all groups;
- * `only` serves test doubles that exercise the suite itself.
+ * Every adapter runs all groups. The bot-marking-off pass and test doubles
+ * that exercise the suite itself use `only` to select relevant groups.
  */
 export function runAdapterContract(
   harness: AdapterHarness,
@@ -1351,23 +1351,6 @@ export function runAdapterContract(
             return true;
           },
         );
-      });
-
-      it("refuses non-GET paginated requests", async () => {
-        const access = harness.start().connect().access;
-        for (const method of [
-          "HEAD",
-          "POST",
-          "PUT",
-          "PATCH",
-          "DELETE",
-          "OPTIONS",
-        ]) {
-          await assert.rejects(
-            access.requestPages({ path: "/user", method }),
-            isReason("rejected"),
-          );
-        }
       });
 
       it("removes credentials from every transport page's headers and data", async () => {

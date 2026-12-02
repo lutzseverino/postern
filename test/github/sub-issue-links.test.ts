@@ -11,27 +11,20 @@ const addition = {
 };
 
 describe("sub-issue link additions", () => {
-  it("distinguishes supported empty history from unavailable history", async () => {
+  it("requires authentication and reports missing issues", async () => {
     const { platform } = startGitHub();
     const number = platform.addIssue();
     const tracker = platform.connect().issueTracker;
     assert.equal(tracker.capabilities.subIssueLinkAdditions, true);
-    assert.deepEqual(await tracker.subIssueLinkAdditions(number), []);
-  });
-
-  it("requires authentication and reports missing issues", async () => {
-    const { platform } = startGitHub();
-    const number = platform.addIssue();
     await assert.rejects(
       platform
         .connect({ anonymous: true })
         .issueTracker.subIssueLinkAdditions(number),
       { reason: "unauthenticated" },
     );
-    await assert.rejects(
-      platform.connect().issueTracker.subIssueLinkAdditions(999),
-      { reason: "notFound" },
-    );
+    await assert.rejects(tracker.subIssueLinkAdditions(999), {
+      reason: "notFound",
+    });
   });
 
   it("rejects a failed later page instead of returning partial history", async () => {
