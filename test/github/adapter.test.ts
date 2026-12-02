@@ -1568,7 +1568,7 @@ describe("GitHub response reading after the status", () => {
         fetch: fetch as never,
       });
       await assert.rejects(
-        connection.releaseSource.releases(),
+        withoutWaits(() => connection.releaseSource.releases()),
         failure(reason, (error) => assert.equal(error.status, status)),
       );
     });

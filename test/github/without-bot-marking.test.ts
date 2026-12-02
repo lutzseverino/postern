@@ -21,4 +21,5 @@ runAdapterContract(
   harnessOver("GitHub without bot marking", (remote, options) =>
     createConnection(detectPlatform(remote), withoutBotMarking, options),
   ),
+  ["accounts", "issue events", "sub-issue link additions"],
 );
