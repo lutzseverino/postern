@@ -1,11 +1,16 @@
 import { readFileSync } from "node:fs";
 import { PlatformError } from "../vendor/postern/postern.mjs";
+import { pinnedFiles } from "../.agents/skills/babysit/platform.mjs";
+import {
+  checkLocation,
+  parseRequiredChecks,
+  requiredChecksTarget,
+} from "../.agents/skills/babysit/required-checks.mjs";
 import {
   cutoffFormat,
   digest,
   same,
   validReceipt,
-  markedRun,
   attestationFormat,
   attestationMarker,
   attestationPayload,
@@ -14,10 +19,19 @@ import {
 } from "./issue-contract-sources.mjs";
 
 export const ledgerBranch = "repo-canon/issue-contracts";
-const configurationPath = ".github/issue-contracts.json";
+export const issueContractConfigurationPath = ".github/issue-contracts.json";
 const request = async (connection, input) =>
   (await connection.access.request(input)).data;
 const base = (connection) => `/repos/${connection.repository.path}`;
+
+// The one interpretation of a trusted mode value. Each reader owns its error
+// for an invalid value; none falls back to prepared mode.
+export function contractSourceMode(value) {
+  if (value?.mode === "prepared") return { mode: "prepared" };
+  if (value?.mode === "body" && /^[a-f0-9]{40}$/.test(value.cutoff ?? ""))
+    return { mode: "body", cutoff: value.cutoff };
+  return null;
+}
 
 // Only trusted default-branch code/configuration calls this reader. No issue
 // text, feedback marker, release install or first observation activates mode.
@@ -32,12 +46,12 @@ export function contractSourceConfiguration(
     if (error.code === "ENOENT") return { mode: "prepared" };
     throw error;
   }
-  if (value?.mode === "prepared") return { mode: "prepared" };
-  if (value?.mode !== "body" || !/^[a-f0-9]{40}$/.test(value.cutoff ?? ""))
+  const mode = contractSourceMode(value);
+  if (!mode)
     throw new Error(
       "Invalid trusted issue-contract mode: body mode requires an immutable cutoff commit.",
     );
-  return { mode: "body", cutoff: value.cutoff };
+  return mode;
 }
 
 async function file(connection, path, ref) {
@@ -101,13 +115,17 @@ export async function sourceEditIdentities(connection, ids) {
       throw new Error(
         "Source edit history is unavailable; cannot prove exact contract identity.",
       );
-    for (const node of data.data.nodes) {
+    for (const [index, node] of data.data.nodes.entries()) {
       const edit = node?.userContentEdits?.nodes?.[0];
       if (
-        !node?.id ||
-        !Object.hasOwn(node, "lastEditedAt") ||
-        (node.lastEditedAt &&
-          (!edit?.id || edit.deletedAt || edit.editedAt !== node.lastEditedAt))
+        node?.id !== batch[index] ||
+        (node.lastEditedAt === null &&
+          node.userContentEdits?.nodes?.length !== 0) ||
+        (node.lastEditedAt !== null &&
+          (!Number.isFinite(Date.parse(node.lastEditedAt)) ||
+            !edit?.id ||
+            edit.deletedAt !== null ||
+            edit.editedAt !== node.lastEditedAt))
       )
         throw new Error(
           "Source edit history is incomplete; recover exact edit identity before reviewing.",
@@ -121,24 +139,100 @@ export async function sourceEditIdentities(connection, ids) {
   return result;
 }
 
+// Complete resulting-content history can prove that an edit never temporarily
+// made an intake body a direct contract or a newer discussion comment a Brief.
+// Retain redacted edit identities for integrity checks and report the gap.
+export async function sourceContentHistories(connection, ids) {
+  const histories = {};
+  for (const id of new Set(ids.filter(Boolean))) {
+    const edits = [];
+    let cursor = null;
+    let count = null;
+    let editedAt = null;
+    do {
+      const data = await request(connection, {
+        method: "POST",
+        path: "/graphql",
+        body: {
+          query: `query ContractSourceHistory($id:ID!,$after:String) { node(id:$id) { ... on Issue { id lastEditedAt userContentEdits(first:100,after:$after) { totalCount nodes { id editedAt deletedAt diff } pageInfo { hasNextPage endCursor } } } ... on IssueComment { id lastEditedAt userContentEdits(first:100,after:$after) { totalCount nodes { id editedAt deletedAt diff } pageInfo { hasNextPage endCursor } } } } }`,
+          variables: { id, after: cursor },
+        },
+      });
+      const node = data?.data?.node;
+      const page = node?.userContentEdits;
+      if (
+        data?.errors?.length ||
+        node?.id !== id ||
+        !Object.hasOwn(node, "lastEditedAt") ||
+        !Number.isSafeInteger(page?.totalCount) ||
+        page.totalCount < 0 ||
+        (count !== null &&
+          (count !== page.totalCount || editedAt !== node.lastEditedAt)) ||
+        !Array.isArray(page?.nodes) ||
+        typeof page.pageInfo?.hasNextPage !== "boolean" ||
+        (page.pageInfo.hasNextPage &&
+          (!page.pageInfo.endCursor || page.pageInfo.endCursor === cursor)) ||
+        page.nodes.some(
+          (edit) =>
+            !edit?.id ||
+            !Number.isFinite(Date.parse(edit.editedAt)) ||
+            (edit.deletedAt !== null &&
+              (typeof edit.deletedAt !== "string" ||
+                !Number.isFinite(Date.parse(edit.deletedAt)))) ||
+            (typeof edit.diff !== "string" &&
+              (edit.deletedAt === null || edit.diff !== null)),
+        )
+      )
+        throw new Error(
+          "Complete authenticated source content history is unavailable; cannot prove contract-source continuity.",
+        );
+      count = page.totalCount;
+      editedAt = node.lastEditedAt;
+      edits.push(...page.nodes);
+      if (
+        new Set(edits.map((edit) => edit.id)).size !== edits.length ||
+        edits.length > count
+      )
+        throw new Error(
+          "Authenticated source content history repeats edits or changed during pagination.",
+        );
+      cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+    } while (cursor);
+    if (
+      edits.length !== count ||
+      (editedAt === null ? count !== 0 : edits[0]?.editedAt !== editedAt)
+    )
+      throw new Error(
+        "Complete authenticated source content history is unavailable; recover every edit before reviewing.",
+      );
+    histories[id] = {
+      complete: edits.every((edit) => edit.deletedAt === null),
+      edits,
+    };
+  }
+  return histories;
+}
+
 // Host/operator callers pin repository configuration independently of their
 // checkout; malformed/unavailable reads never fall back to prepared mode.
-export async function readContractSourceConfiguration(connection) {
-  const repository = await request(connection, { path: base(connection) });
-  const ref = await request(connection, {
-    path: `${base(connection)}/git/ref/heads/${repository.default_branch}`,
+export async function readContractSourceConfiguration(connection, snapshot) {
+  snapshot ??= await pinnedFiles(connection, {
+    mode: issueContractConfigurationPath,
   });
-  const selected = await file(connection, configurationPath, ref.object.sha);
-  if (!selected || selected.value?.mode === "prepared")
-    return { mode: "prepared" };
-  if (
-    selected.value?.mode !== "body" ||
-    !/^[a-f0-9]{40}$/.test(selected.value.cutoff ?? "")
-  )
+  const selected = snapshot.files.mode;
+  if (selected === null) return { mode: "prepared" };
+  try {
+    const mode = contractSourceMode(JSON.parse(selected));
+    if (mode) return mode;
+  } catch (error) {
     throw new Error(
-      "Unknown repository contract mode; restore trusted configuration before publication.",
+      `${snapshot.evidence}: Invalid issue-contract mode. Restore trusted configuration before publication. ${error.message}`,
+      { cause: error },
     );
-  return { mode: "body", cutoff: selected.value.cutoff };
+  }
+  throw new Error(
+    `${snapshot.evidence}: Unknown repository contract mode. Restore trusted configuration before publication.`,
+  );
 }
 
 export async function loadContractSources(
@@ -172,6 +266,7 @@ export async function saveContractSourceRecord(
   number,
   facts,
   record,
+  persist = true,
 ) {
   if (!record || same(record, facts.record)) return;
   if (
@@ -196,14 +291,16 @@ export async function saveContractSourceRecord(
     throw new Error(
       "Cannot reset durable contract migration, retirement or original intake.",
     );
-  const write = await put(
-    connection,
-    `issues/${number}.json`,
-    record,
-    facts.recordSha,
-  );
+  if (persist) {
+    const write = await put(
+      connection,
+      `issues/${number}.json`,
+      record,
+      facts.recordSha,
+    );
+    facts.recordSha = write.content.sha;
+  }
   facts.record = record;
-  facts.recordSha = write.content.sha;
 }
 
 // Host-side prepublication operation, before replacing intake. The model
@@ -216,6 +313,7 @@ export async function captureContractIntake(
   issue,
   edits,
   writerProof = null,
+  { persist = true } = {},
 ) {
   if (
     !facts.trusted ||
@@ -232,7 +330,7 @@ export async function captureContractIntake(
       triageResult,
     );
     const record = { ...facts.record, intake };
-    await saveContractSourceRecord(connection, number, facts, record);
+    await saveContractSourceRecord(connection, number, facts, record, persist);
     return record;
   }
   if (facts.receipt.issues.some((entry) => entry.number === number))
@@ -268,7 +366,7 @@ export async function captureContractIntake(
       issue.nodeId,
       triageResult,
     );
-  await saveContractSourceRecord(connection, number, facts, record);
+  await saveContractSourceRecord(connection, number, facts, record, persist);
   return record;
 }
 
@@ -341,7 +439,6 @@ export async function recordContractPublication(
     payload.outcome !== "success" ||
     payload.revision !== revision ||
     !same(payload.source, source) ||
-    markedRun(comment.body, triageResult.marker) !== payload.run ||
     !same(payload.intake, {
       author: facts.record.intake.author,
       writerRun: facts.record.intake.writerRun,
@@ -358,7 +455,7 @@ export async function recordContractPublication(
       revision: digest(comment.body),
     },
   };
-  if (
+  const recorded =
     facts.record.publication &&
     same(
       {
@@ -366,22 +463,27 @@ export async function recordContractPublication(
         attestation: facts.record.publication.attestation,
       },
       proof,
-    )
-  ) {
-    await requestContractEvaluation(connection, number);
-    return;
-  }
-  if (facts.record.publication?.attestation.id === String(comment.id))
-    throw new Error(
-      "Publication evidence is immutable; an edited or replaced attestation needs fresh person acceptance or a new body revision.",
     );
-  await saveContractSourceRecord(connection, number, facts, {
-    ...facts.record,
-    migrated: true,
-    retired: true,
-    publication: proof,
-  });
-  await requestContractEvaluation(connection, number);
+  if (!recorded) {
+    if (facts.record.publication?.attestation.id === String(comment.id))
+      throw new Error(
+        "Publication evidence is immutable; an edited or replaced attestation needs fresh person acceptance or a new body revision.",
+      );
+    await saveContractSourceRecord(connection, number, facts, {
+      ...facts.record,
+      migrated: true,
+      retired: true,
+      publication: proof,
+    });
+  }
+  try {
+    await requestContractEvaluation(connection, number);
+  } catch (error) {
+    throw new Error(
+      `Publication proof remains saved and needs evaluation, not republication. ${error.message}`,
+      { cause: error },
+    );
+  }
 }
 
 // Operator capture enumerates every open issue through the complete port list,
@@ -415,6 +517,13 @@ export async function captureContractCutoff(connection, identity, inventory) {
 export async function installContractCutoff(connection, receipt, inventory) {
   if (!validReceipt(receipt, connection.repository.path))
     throw new Error("Invalid complete cutoff receipt.");
+  try {
+    await evaluationDispatchAvailable(connection);
+  } catch (error) {
+    throw new Error(`Activation did not occur. ${error.message}`, {
+      cause: error,
+    });
+  }
   const current = await inventory();
   if (!current.complete || !same(current.issues, receipt.issues))
     throw new Error(
@@ -454,29 +563,58 @@ export async function installContractCutoff(connection, receipt, inventory) {
     );
   const config = await file(
     connection,
-    configurationPath,
+    issueContractConfigurationPath,
     repository.default_branch,
   );
   if (config?.value?.mode === "body")
     throw new Error("Body mode is already active; never replace its cutoff.");
   await put(
     connection,
-    configurationPath,
+    issueContractConfigurationPath,
     { mode: "body", cutoff },
     config?.sha,
     repository.default_branch,
   );
   for (const entry of receipt.issues)
-    await requestContractEvaluation(connection, entry.number);
+    await dispatchContractEvaluation(connection, entry.number);
   return cutoff;
 }
 
 // Repository dispatch needs the same Contents-write host authority as ledger
 // persistence. Its only effect is a fresh trusted evaluation, never acceptance.
 // Retry even when proof was already recorded, so a failed wake is recoverable.
-export async function requestContractEvaluation(connection, number) {
-  if (!Number.isSafeInteger(number) || number < 1)
-    throw new Error("A positive issue number is required for evaluation.");
+export async function requestContractEvaluation(connection, number, snapshot) {
+  validateEvaluationNumber(number);
+  await evaluationDispatchAvailable(connection, snapshot);
+  await dispatchContractEvaluation(connection, number);
+}
+
+// Seam (deferred): direct off-Actions evaluation adapter; consumers: 2; extract at 3.
+async function evaluationDispatchAvailable(connection, snapshot) {
+  snapshot ??= await pinnedFiles(connection, {
+    requiredChecks: requiredChecksTarget,
+  });
+  if (snapshot.files.requiredChecks === null)
+    throw new Error(
+      `${snapshot.evidence}: ${requiredChecksTarget} is missing.`,
+    );
+  let names;
+  try {
+    names = parseRequiredChecks(snapshot.files.requiredChecks);
+  } catch (error) {
+    throw new Error(`${snapshot.evidence}: ${error.message}`, { cause: error });
+  }
+  if (checkLocation(names) === "runner")
+    throw new Error(
+      `${snapshot.evidence}: Repo Canon's repository dispatch has no runner receiver. ` +
+        "Use the off-Actions entry point: node vendor/repo-canon/validate.mjs <neutral-input.json>, " +
+        "with POSTERN_TOKEN for the runner account declared as accounts.runner in .repo-standards/selection.yaml. " +
+        "See docs/development/issue-contract-validation.md#runner-evaluation for the neutral issue-contract input.",
+    );
+}
+
+async function dispatchContractEvaluation(connection, number) {
+  validateEvaluationNumber(number);
   await request(connection, {
     method: "POST",
     path: `${base(connection)}/dispatches`,
@@ -485,4 +623,9 @@ export async function requestContractEvaluation(connection, number) {
       client_payload: { issue: number },
     },
   });
+}
+
+function validateEvaluationNumber(number) {
+  if (!Number.isSafeInteger(number) || number < 1)
+    throw new Error("A positive issue number is required for evaluation.");
 }

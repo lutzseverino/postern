@@ -3,8 +3,17 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { PlatformError } from "../postern/postern.mjs";
+import { isDeepStrictEqual } from "node:util";
+import verdictSchema from "../../test/fixtures/issue-contract-v5.schema.json" with { type: "json" };
+import { connect, PlatformError } from "../postern/postern.mjs";
 import { lexer } from "../marked/marked.esm.js";
+import { matchesResultAccount } from "../../.agents/skills/babysit/trusted-result-account.mjs";
+import { pinnedFiles } from "../../.agents/skills/babysit/platform.mjs";
+import {
+  checkLocation,
+  parseRequiredChecks,
+  requiredChecksTarget,
+} from "../../.agents/skills/babysit/required-checks.mjs";
 import { canonicalLabelName } from "../../operations/lib/canonical-labels.mjs";
 import {
   interpretMarkdown,
@@ -22,7 +31,7 @@ import {
   digest,
   isFactoryTriageAuthor,
   attestationPayload,
-  markedRun,
+  canonWriterRun,
   reviewAttestationMarker,
   verifyReviewAttestation,
 } from "../../scripts/issue-contract-sources.mjs";
@@ -31,9 +40,64 @@ import {
   loadContractSources,
   saveContractSourceRecord,
   sourceEditIdentities,
+  sourceContentHistories,
   captureContractIntake,
   contractSourceConfiguration,
 } from "../../scripts/issue-contract-store.mjs";
+
+// The on-Actions acting login and the sole fallback for result readers.
+export const actionsValidatorLogin = "github-actions[bot]";
+export const sourceReadCredentialName = "REPO_CANON_SOURCE_READ_TOKEN";
+export const issueContractAccountSelection = ".repo-standards/selection.yaml";
+export const issueContractAccountFiles = {
+  selection: issueContractAccountSelection,
+  requiredChecks: requiredChecksTarget,
+};
+
+/**
+ * @param {ReturnType<typeof connect>} connection
+ * @param {(path: string) => ReturnType<typeof connect>} [actingConnectionFor]
+ * @param {{ credential?: string, fetch?: typeof globalThis.fetch, timeoutMs?: number }} [options]
+ */
+export function specificationSourceConnections(
+  connection,
+  actingConnectionFor,
+  { credential, fetch, timeoutMs } = {},
+) {
+  return (path) => {
+    if (credential)
+      return connect(
+        { ...connection.repository, path },
+        { credential, fetch, timeoutMs },
+      );
+    return path.toLowerCase() === connection.repository.path.toLowerCase()
+      ? connection
+      : actingConnectionFor?.(path);
+  };
+}
+
+// /user excludes App installation tokens. GraphQL's Bot login omits the
+// suffix that REST authors and events carry.
+export async function actingLogin(connection) {
+  const { data: identity } = await connection.access.request({
+    method: "POST",
+    path: "/graphql",
+    body: {
+      query: "query TriageActingAccount { viewer { __typename login } }",
+    },
+  });
+  const viewer = identity?.data?.viewer;
+  if (
+    identity?.errors?.length ||
+    !["User", "Bot"].includes(viewer?.__typename) ||
+    typeof viewer.login !== "string" ||
+    !viewer.login.trim()
+  )
+    throw new Error("Could not identify the acting account.");
+  return viewer.__typename === "Bot" && !viewer.login.endsWith("[bot]")
+    ? `${viewer.login}[bot]`
+    : viewer.login;
+}
 
 // Pinned once by release:prepare for the first stable release shipping Seams.
 // The annotated tag and GitHub release are the immutable public identity.
@@ -111,7 +175,6 @@ export async function resolveSeamsBoundary(connection, tag = seamsReleaseTag) {
 // `type:` label carries.
 const categories = new Set(["bug", "enhancement"]);
 const categoryLabel = (category) => `type:${category}`;
-const categoryLabels = new Set([...categories].map(categoryLabel));
 const wayfinderChildLabels = new Set([
   "wayfinder:research",
   "wayfinder:prototype",
@@ -147,7 +210,7 @@ const contractSectionNames = new Set([
 ]);
 
 // Whether an issue's contract is a directly authored specification: it carries
-// no Wayfinder or triage category label, and its body's recognized contract
+// no Wayfinder label, and its body's recognized contract
 // headings identify a specification. Labels are names or GitHub label objects.
 export function isSpecification({ labels, body }) {
   const names = (labels ?? []).map((label) =>
@@ -156,10 +219,12 @@ export function isSpecification({ labels, body }) {
   return (
     !names.some(
       (name) => name === "wayfinder:map" || wayfinderChildLabels.has(name),
-    ) &&
-    !names.some((name) => categoryLabels.has(name)) &&
-    identifyContract(parseSections(body ?? "")) === "specification"
+    ) && identifyContractContent(body) === "specification"
   );
+}
+
+function identifyContractContent(body) {
+  return identifyContract(parseSections(body ?? ""));
 }
 
 function identifyContract(sections) {
@@ -251,7 +316,8 @@ function proseLines(markdown) {
   return { lines: lines.map((line) => line.trim()).filter(Boolean), links };
 }
 
-const repositoryPattern = String.raw`[\w.-]+\/[\w.-]+`;
+const repositoryPart = String.raw`[\w.-]+`;
+const repositoryPattern = String.raw`${repositoryPart}\/${repositoryPart}`;
 
 function referenceText({ repository, number }, from) {
   return repository.toLowerCase() === from.toLowerCase()
@@ -259,16 +325,51 @@ function referenceText({ repository, number }, from) {
     : `${repository}#${number}`;
 }
 
+function* supersessionMatches(value) {
+  const adrStart = String.raw`\bADR(s?)[ -]?`;
+  const reference = (qualifier) =>
+    new RegExp(
+      String.raw`https:\/\/github\.com\/(${repositoryPattern})\/issues\/(\d+)|(?<![\w/#])(${qualifier})?#(\d+)|(?:(${qualifier})\s+)?${adrStart}(\d+)((?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)\d+\b)*)`,
+      "iy",
+    );
+  const qualified = reference(repositoryPattern);
+  // An impossible qualifier keeps the capture positions the same.
+  const unqualified = reference("(?!)");
+  const owner = new RegExp(repositoryPart, "y");
+  const repositorySuffix = new RegExp(
+    String.raw`\/${repositoryPart}(?:(#)|\s+${adrStart})(?=\d)`,
+    "iy",
+  );
+  let ownerEnd = 0;
+  let suffix = null;
+  for (let index = 0; index < value.length;) {
+    if (index >= ownerEnd) {
+      owner.lastIndex = index;
+      const hasOwner = owner.test(value);
+      ownerEnd = hasOwner ? owner.lastIndex : index + 1;
+      repositorySuffix.lastIndex = ownerEnd;
+      suffix = hasOwner ? repositorySuffix.exec(value) : null;
+    }
+
+    // Test the qualifier's suffix once per owner run. Even without a
+    // qualifier, a bare reference can start inside that run.
+    // The issue lookbehind can also admit a later start after '.' or '-'.
+    const canQualify =
+      suffix && (!suffix[1] || !/[\w/#]/.test(value[index - 1] ?? ""));
+    const id = canQualify ? qualified : unqualified;
+    id.lastIndex = index;
+    const match = id.exec(value);
+    index = match ? id.lastIndex : index + 1;
+    if (match) yield match;
+  }
+}
+
 // The ADR and issue ids a `Supersedes:` value names in its prose. A value
 // starting with `none` names none, whatever its explanation cites.
 function supersededIds(value, repository) {
   const ids = { issues: [], adrs: [] };
   if (/^none\b/i.test(value)) return ids;
-  const id = new RegExp(
-    String.raw`https:\/\/github\.com\/(${repositoryPattern})\/issues\/(\d+)|(?<![\w/#])(?:(${repositoryPattern}))?#(\d+)|(?:(${repositoryPattern})\s+)?\bADR(s?)[ -]?(\d+)((?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)\d+\b)*)`,
-    "gi",
-  );
-  for (const match of value.matchAll(id)) {
+  for (const match of supersessionMatches(value)) {
     const [, urlRepository, urlNumber, issueRepository, issueNumber] = match;
     const [adrRepository, plural, adrNumber, more] = match.slice(5);
     if (urlNumber || issueNumber)
@@ -360,12 +461,13 @@ export function contractFootprint(body, repository) {
 // `ADR 0045` cites it unless another known repository qualifies it.
 function citesAdr(body, issueRepository, adr, knownRepositories) {
   const { lines, links } = proseLines(body ?? "");
-  const own = issueRepository.toLowerCase() === adr.repository.toLowerCase();
+  const adrRepository = adr.repository.toLowerCase();
+  const own = issueRepository.toLowerCase() === adrRepository;
   const padded = String(adr.number).padStart(4, "0");
   const linked = links.some((href) => {
     const target = href.toLowerCase();
     const inRepository =
-      target.includes(`github.com/${adr.repository.toLowerCase()}/`) ||
+      target.includes(`github.com/${adrRepository}/`) ||
       (own && !/^[a-z][a-z0-9+.-]*:/.test(target));
     return (
       inRepository &&
@@ -373,24 +475,46 @@ function citesAdr(body, issueRepository, adr, knownRepositories) {
     );
   });
   if (linked) return true;
-  const adrName = adr.repository.split("/")[1].toLowerCase();
+  const adrName = adrRepository.split("/")[1];
   const others = knownRepositories
-    .filter((path) => path.toLowerCase() !== adr.repository.toLowerCase())
+    .filter((path) => path.toLowerCase() !== adrRepository)
     .flatMap((path) => [path.toLowerCase(), path.split("/")[1].toLowerCase()]);
-  const citation = new RegExp(
-    String.raw`(?:(\S+)\s+)?\bADR[ -]?0*${adr.number}(?!\d)`,
-    "gi",
-  );
-  for (const line of lines)
-    for (const [, before] of line.matchAll(citation)) {
-      const qualifier = (before ?? "").replace(/[^\w./-]/g, "").toLowerCase();
-      if (
-        qualifier === adr.repository.toLowerCase() ||
-        qualifier === adrName ||
-        (own && !qualifier.includes("/") && !others.includes(qualifier))
-      )
-        return true;
+  const reference = String.raw`\bADR[ -]?0*${adr.number}(?!\d)`;
+  const qualified = new RegExp(reference, "iy");
+  const standalone = new RegExp(String.raw`\S*?${reference}`, "iy");
+  for (const line of lines) {
+    let consumed = 0;
+    for (const { 0: span, 1: token, index } of line.matchAll(/(\S+)\s*/g)) {
+      const start = Math.max(index, consumed);
+      const end = index + token.length;
+      if (start >= end) continue;
+
+      // Try the whole remaining token as a qualifier before looking for a
+      // standalone reference inside it. Each match consumes its reference,
+      // even when its qualifier points to a different repository.
+      qualified.lastIndex = index + span.length;
+      if (qualified.lastIndex > end && qualified.test(line)) {
+        consumed = qualified.lastIndex;
+        const qualifier = line
+          .slice(start, end)
+          .replace(/[^\w./-]/g, "")
+          .toLowerCase();
+        if (
+          qualifier === adrRepository ||
+          qualifier === adrName ||
+          (own && !qualifier.includes("/") && !others.includes(qualifier))
+        )
+          return true;
+        continue;
+      }
+
+      standalone.lastIndex = start;
+      while (standalone.lastIndex < end && standalone.test(line)) {
+        if (own) return true;
+        consumed = standalone.lastIndex;
+      }
     }
+  }
   return false;
 }
 
@@ -484,10 +608,9 @@ export async function supersededWithoutFate({
   return unfated;
 }
 
-// The result's footprint line for a direct contract: adds against deletes
-// over the contract and, for a specification, its tickets, which
-// `snapshot.tickets` holds as `{ repository, number, body }`. Shown, never
-// gated; a contract without the three fields is listed as unknown.
+// The result's footprint line shows the adds and deletes tally over a direct
+// contract and its tickets, any unknown footprints, and any refusal of a new
+// readiness grant for the contract itself.
 function footprintTally(snapshot, result) {
   if (!directContractKinds.includes(result.kind)) return null;
   const { repository } = snapshot;
@@ -504,8 +627,14 @@ function footprintTally(snapshot, result) {
   const known = contracts.filter(({ footprint }) => footprint.known);
   const unknown = contracts.filter(({ footprint }) => !footprint.known);
   const fields = "`Supersedes:`, `Adds:` and `Deletes:`";
+  const refusal = footprintRefusal(
+    result.kind,
+    result.contract.body,
+    repository,
+  );
+  const errorNote = refusal ? ` ${refusal}` : "";
   if (contracts.length === 1 && !known.length)
-    return `Footprint: unknown, without ${fields} lines.`;
+    return `Footprint: unknown, without ${fields} lines.${errorNote}`;
   const count = (number, noun) => `${number} ${noun}${number === 1 ? "" : "s"}`;
   const adds = known.flatMap(({ footprint }) => footprint.adds).length;
   const deletes = known.flatMap(({ footprint }) => footprint.deletes).length;
@@ -517,12 +646,6 @@ function footprintTally(snapshot, result) {
   const unknownNote = unknown.length
     ? ` Unknown footprint, without ${fields} lines: ${unknown.map(({ name }) => name).join(", ")}.`
     : "";
-  const refusal = footprintRefusal(
-    result.kind,
-    result.contract.body,
-    repository,
-  );
-  const errorNote = refusal ? ` ${refusal}` : "";
   return `Footprint: ${count(adds, "add")} against ${count(deletes, "delete")}${scope}, shown and never gated.${unknownNote}${errorNote}`;
 }
 
@@ -538,8 +661,110 @@ export function footprintRefusal(kind, body, repository) {
     : null;
 }
 
-// The refusal naming each superseded issue still missing a fate.
-export function supersessionRefusal(unfated, repository) {
+// GitHub's summary counts native links even when the credential cannot see
+// every child. Read it alongside each page and fail closed on partial data.
+async function specificationChildren(connection, number) {
+  const [owner, name] = connection.repository.path.split("/");
+  const children = new Map();
+  const cursors = new Set();
+  let total;
+  let after = null;
+  for (;;) {
+    const { data: response } = await connection.access.request({
+      method: "POST",
+      path: "/graphql",
+      body: {
+        query: `query SpecificationChildren($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) { issue(number: $number) {
+            subIssuesSummary { total }
+            subIssues(first: 100, after: $after) {
+              nodes { number repository { nameWithOwner } }
+              pageInfo { hasNextPage endCursor }
+            }
+          } }
+        }`,
+        variables: { owner, name, number, after },
+      },
+    });
+    const issue = response?.data?.repository?.issue;
+    const count = issue?.subIssuesSummary?.total;
+    const page = issue?.subIssues;
+    if (response?.errors?.length || !issue)
+      throw new Error("Native sub-issues are unavailable.");
+    if (
+      !Number.isSafeInteger(count) ||
+      count < 0 ||
+      (total !== undefined && count !== total) ||
+      !Array.isArray(page?.nodes) ||
+      typeof page.pageInfo?.hasNextPage !== "boolean"
+    )
+      return null;
+    total = count;
+    for (const child of page.nodes) {
+      const repository = child?.repository?.nameWithOwner;
+      const number = child?.number;
+      if (
+        typeof repository !== "string" ||
+        !/^[\w.-]+\/[\w.-]+$/.test(repository) ||
+        !Number.isSafeInteger(number) ||
+        number < 1
+      )
+        return null;
+      const key = `${repository.toLowerCase()}#${number}`;
+      if (children.has(key)) return null;
+      children.set(key, { repository, number });
+    }
+    if (!page.pageInfo.hasNextPage)
+      return children.size === total ? [...children.values()] : null;
+    after = page.pageInfo.endCursor;
+    if (typeof after !== "string" || !after || cursors.has(after)) return null;
+    cursors.add(after);
+  }
+}
+
+export async function readSpecificationFates({
+  specification,
+  footprint,
+  sourceConnectionFor,
+}) {
+  let tickets;
+  try {
+    tickets = await specificationChildren(
+      sourceConnectionFor(specification.repository),
+      specification.number,
+    );
+  } catch {
+    return { error: "children" };
+  }
+  if (!tickets) return { error: "incomplete" };
+  try {
+    return {
+      unfated: await supersededWithoutFate({
+        specification,
+        footprint,
+        tickets,
+        trackerFor: (path) => sourceConnectionFor(path).issueTracker,
+      }),
+    };
+  } catch {
+    return { error: "sources" };
+  }
+}
+
+// Only known diagnostics and the established unfated references reach results.
+export function supersessionRefusal(supersession, repository) {
+  if (!supersession)
+    return "The fates of the issues this specification supersedes were not read.";
+  const { unfated, error } = supersession;
+  if (error) {
+    const problem =
+      error === "children"
+        ? "Could not read the specification's native sub-issues."
+        : error === "incomplete"
+          ? "The specification's native sub-issue listing is incomplete or could not be verified."
+          : "Could not read the source issues or fates this specification requires.";
+    return `${problem} Check Issues: read access to all required repositories using the credential for source reads. Set or replace ${sourceReadCredentialName} if needed, then apply readiness again.`;
+  }
   return unfated.length
     ? `Readiness waits for a fate on each open issue this specification supersedes; post one on ${unfated.map((reference) => referenceText(reference, repository)).join(", ")}.`
     : null;
@@ -554,21 +779,17 @@ export const resultFormat = "repo-canon/issue-contract-state/v1";
 // still read from those notices.
 const needsAttentionHeading = "## Issue contract needs attention";
 const structureCorrectedHeading = "## Issue contract structure corrected";
-const readinessRemovedHeading = "## Issue contract readiness removed";
-const readinessRemovedLead = "❌ **Readiness removed**";
-// An open issue's workflow state is its one `state:` label, or the `wontfix`
-// outcome that closes it. Only `state:ready` is readiness, bound to a review;
-// the validator's own fallback is `state:triage`. The `triage` readiness
-// command applies this label.
+export const verdictFormat = "repo-canon/issue-contract-state/v5";
 export const readyLabels = new Set(["state:ready"]);
-const fallbackState = "state:triage";
-const isWorkflowLabel = (label) =>
-  label.startsWith("state:") || label === "wontfix";
-// What closing an issue clears: its workflow state, owner gates and factory
-// machine state. `wontfix`, `type:`, `priority:`, `model:` and unrelated
-// labels stay.
-const isClearedOnClose = (label) =>
-  ["state:", "gate:", "factory:"].some((family) => label.startsWith(family));
+const [readyLabel] = readyLabels;
+export const stopLabels = [
+  "state:triage",
+  "state:owner",
+  "state:grill",
+  "state:reporter",
+  "state:carried",
+  "wontfix",
+];
 const missingLabelEventError =
   "The authoritative issue timeline does not contain the current readiness label event.";
 const agentBriefHeadingNames = new Set(["agent brief"]);
@@ -627,12 +848,11 @@ const wayfinderChildFields = new Set(["parent", "question"]);
 // - `blockedBy`, `parent`: the port relationships and the resolved parent;
 // - `bodyRevision`: the direct body's `{ id, lastEditedAt }` edit revision;
 // - `issueEvents`: the complete authoritative issue-event timeline;
-// - `repositoryLabels`: the complete live repository label names;
 // - `permissions`: each looked-up login's repository `{ role }`, `null` when
 //   GitHub reports none, with an `error` when the lookup failed;
 // - `evaluatedAt`: the second the adapter decided in, which the result
 //   records;
-// - `triageResult`: the factory's triage result as `factoryTriageResult`
+// - `triageResult`: the factory's triage result as `readFactoryAccount`
 //   reads it, `null` when only people grant readiness.
 // The timeline is read whenever the issue uses workflow state, permissions for
 // a structurally complete contract or Seams migration evidence, and
@@ -645,8 +865,8 @@ const wayfinderChildFields = new Set(["parent", "question"]);
 // facts (the labels the issue was opened with, and whether a `labeled` run's
 // sender is the opener), and a readiness label the timeline has not recorded.
 // The result it writes records that event as the one it evaluated.
-// Returns the labels to remove and add, the feedback comment write (`null` for
-// none, a `null` `commentId` to create it), and the exit code with its message.
+// Returns the feedback comment write (`null` for none, a `null`
+// `commentId` to create it), and the exit code with its message.
 // An open issue's evaluation always writes its result, unless the issue carries
 // no implementation contract and has never had a result.
 export function decideIssueContract(snapshot) {
@@ -665,7 +885,7 @@ export function decideIssueContract(snapshot) {
     contractSources: { ...snapshot.contractSources, record: selected.record },
     selectedSource: selected,
     comments:
-      !findFeedback(snapshot.comments) && saved
+      !findFeedback(snapshot.comments, snapshot.validatorLogin) && saved
         ? [...snapshot.comments, saved]
         : snapshot.comments,
   };
@@ -674,7 +894,7 @@ export function decideIssueContract(snapshot) {
     assessed.valid && assessed.contract?.type === "issue-body"
       ? bodyTriageAssociation(effective, contractRevision(effective, assessed))
       : null;
-  const previous = findFeedback(effective.comments);
+  const previous = findFeedback(effective.comments, effective.validatorLogin);
   if (
     association &&
     same(feedbackState(previous?.body)?.factoryTriage, association) &&
@@ -684,34 +904,10 @@ export function decideIssueContract(snapshot) {
     selected.record.publication.noticedAt =
       previous.updated_at ?? previous.updatedAt ?? null;
   const decision = decideCurrentContract(effective);
-  if (decision.feedback) {
-    const line = feedbackStateLine(decision.feedback.body);
-    const state = JSON.parse(line.slice(feedbackStatePrefix.length, -4));
-    if (state.baseFormat) state.baseFormat = bodyResultFormat;
-    else state.format = bodyResultFormat;
-    state.selection = selected.selection;
-    state.observation = issueContractObservation({
-      ...snapshot,
-      issue: {
-        ...snapshot.issue,
-        labels: [
-          ...new Set([
-            ...snapshot.issue.labels
-              .map(labelName)
-              .filter((label) => !decision.removeLabels.includes(label)),
-            ...decision.addLabels,
-          ]),
-        ],
-      },
-    });
-    state.factoryTriage = association;
-    decision.feedback.body = decision.feedback.body.replace(
-      line,
-      `${feedbackStatePrefix}${JSON.stringify(state)} -->`,
-    );
+  if (decision.feedback)
     // A restored durable notice must recreate the platform comment.
-    decision.feedback.commentId = findFeedback(snapshot.comments)?.id ?? null;
-  }
+    decision.feedback.commentId =
+      findFeedback(snapshot.comments, snapshot.validatorLogin)?.id ?? null;
   return {
     ...decision,
     sourceRecord: selected.record,
@@ -724,6 +920,7 @@ function selectedSource(snapshot) {
     {
       ...snapshot,
       bodyBrief: Boolean(agentBriefHeading(snapshot.issue.body ?? "")),
+      bodyKind: identifyContractContent(snapshot.issue.body),
       deletedBrief:
         snapshot.event?.kind === "commentDeleted" &&
         agentBriefHeading(snapshot.event.comment?.body ?? "")
@@ -742,28 +939,19 @@ function selectedSource(snapshot) {
 }
 
 function decideCurrentContract(snapshot) {
-  if (snapshot.issue.state === "closed") {
-    const removeLabels = (snapshot.issue.labels ?? [])
-      .map(labelName)
-      .filter(isClearedOnClose);
+  if (snapshot.issue.state === "closed")
     return issueDecision({
       exitCode: 0,
       message:
-        removeLabels.length > 0
-          ? `Skipped closed issue validation; removed ${removeLabels.join(", ")}.`
-          : "Skipped closed issue; issue contract validation handles open issues only.",
-      removeLabels,
+        "Skipped closed issue; issue contract validation handles open issues only.",
     });
-  }
 
   const { comments } = snapshot;
   let result = assessStructure(snapshot);
-  const previousFeedback = findFeedback(comments);
-  const recorded = feedbackState(previousFeedback?.body);
-  const timeline = result.usesWorkflowState ? issueTimeline(snapshot) : null;
-  let exemption = null;
-  let retainedEvidence =
-    recorded?.format === seamsResultFormat ? recorded.seamsExemption : null;
+  const previousFeedback = findFeedback(comments, snapshot.validatorLogin);
+  const recorded = previousState(previousFeedback?.body);
+  const timeline = snapshot.issueEvents ? issueTimeline(snapshot) : null;
+  let retainedEvidence = recorded?.seamsExemption ?? null;
   // Planning can retain past proof without selecting or authorizing a Brief.
   if (
     result.usesWorkflowState &&
@@ -779,8 +967,8 @@ function decideCurrentContract(snapshot) {
           "Unresolved Seams release boundary; no labels or feedback changed.",
       });
     if (
-      recorded?.format === seamsResultFormat &&
-      !same(recorded.seamsExemption.boundary, snapshot.seamsBoundary)
+      retainedEvidence &&
+      !same(retainedEvidence.boundary, snapshot.seamsBoundary)
     )
       return issueDecision({
         exitCode: 1,
@@ -790,7 +978,7 @@ function decideCurrentContract(snapshot) {
     retainedEvidence = historicalSeamsApproval(snapshot, recorded);
     if (result.contract && result.kind === "triaged Agent Brief") {
       const contract = contractRevision(snapshot, result);
-      exemption =
+      const exemption =
         retainedEvidence?.revision === contract.revision &&
         same(retainedEvidence.source, contract.source)
           ? retainedEvidence
@@ -798,144 +986,78 @@ function decideCurrentContract(snapshot) {
       result = assessStructure(snapshot, !exemption);
     }
   }
-  const stateWrites = (kept = null) =>
-    timeline
-      ? settledStates(result.labels, timeline, kept)
-      : { removeLabels: readinessLabels(result.labels), addLabels: [] };
-  // What every result written by this evaluation records about it.
-  const evaluation = {
-    // A held selector has no current contract. Retain historical proof without
-    // claiming a selected revision, so a label-only repair does not erase it.
-    seamsExemption: exemption ?? (!result.contract ? retainedEvidence : null),
-    ...(exemption
-      ? {
-          revision: exemption.revision,
-          source: exemption.source,
-          publishedAt: recorded.publishedAt,
-        }
-      : {}),
+  const contract = result.contract && contractRevision(snapshot, result);
+  const source = result.contract && publicSource(snapshot, result.contract);
+  const review =
+    result.valid && contract ? factoryReview(snapshot, result, contract) : null;
+  const readiness = assessReadiness({
+    snapshot,
+    result,
+    timeline,
+    previousFeedback,
+    contract,
+    source,
+    review,
+  });
+  if (readiness.error)
+    return issueDecision({ exitCode: 1, message: readiness.error });
+  const published = {
     kind: result.kind,
+    revision: contract?.revision ?? null,
+    source,
+    publishedAt:
+      result.valid && contract
+        ? revisionPublishedAt(
+            recorded,
+            previousFeedback,
+            contract.revision,
+            source,
+          )
+        : null,
+    grant: readiness.grant,
+    selection: snapshot.selectedSource?.selection ?? null,
+    observation: verdictObservation(snapshot),
+    observedStops: stopLabels.filter((label) => result.labels.has(label)),
+    factoryTriage:
+      result.valid && contract?.source.type === "issue-body"
+        ? bodyTriageAssociation(snapshot, contract)
+        : null,
+    factoryReview: publishedReview(review, recorded, previousFeedback),
+    seamsExemption: retainedEvidence,
     event: evaluatedEvent(snapshot.event),
-    evaluatedAt: snapshot.evaluatedAt ?? null,
+    evaluatedAt: snapshot.evaluatedAt,
     observedEventId: eventId(timeline?.latestObservedTransition()),
-    sourceInvalidation: recorded?.sourceInvalidation ?? null,
+    sourceInvalidation: readiness.sourceInvalidation,
+    footprint:
+      result.valid && contract ? footprintTally(snapshot, result) : null,
+    rejectionReason: readiness.rejectedCreationLabel
+      ? readiness.grant.reason
+      : null,
+    rejectedCreationLabel: readiness.rejectedCreationLabel ?? null,
   };
 
   if (!result.valid) {
     return issueDecision({
       exitCode: 1,
       message: result.errors.join("\n"),
-      ...stateWrites(),
       feedback: feedbackChange(
-        comments,
-        invalidFeedback(result.errors, evaluation),
+        snapshot,
+        invalidFeedback(result.errors, published),
       ),
     });
   }
-
-  if (!result.contract) {
-    // An issue without an implementation contract gets a result only once it
-    // has had one, so intake forms and planning issues stay free of notices.
+  if (!contract && !previousFeedback && !result.labels.has(readyLabel)) {
+    const classification = classificationDiscrepancy(snapshot, result);
     return issueDecision({
       exitCode: 0,
-      message: `Valid ${result.kind}.`,
-      ...stateWrites(),
-      feedback: previousFeedback
-        ? feedbackChange(
-            comments,
-            noContractFeedback(
-              evaluation,
-              recorded?.status === "needs-attention",
-            ),
-          )
-        : null,
+      message: `Valid ${result.kind}.${classification ? ` Classification discrepancy: ${classification}` : ""}`,
     });
   }
-
-  const contract = contractRevision(snapshot, result);
-  const revision = contract.revision;
-  const review = factoryReview(snapshot, result, contract);
-  const readiness = assessReadiness({
-    snapshot,
-    result,
-    timeline,
-    previousFeedback,
-    revision,
-    openingEligible: contract.openingEligible,
-    review,
-  });
-  const published = {
-    ...evaluation,
-    revision,
-    source: contract.source,
-    publishedAt: revisionPublishedAt(recorded, previousFeedback, revision),
-    sourceInvalidation:
-      readiness.sourceInvalidation ?? evaluation.sourceInvalidation,
-    footprint: footprintTally(snapshot, result),
-    factoryReview: publishedReview(review, recorded, previousFeedback),
-  };
-  if (!readiness.valid) {
-    const writes = stateWrites();
-    return issueDecision({
-      exitCode: 1,
-      message: readiness.error,
-      ...writes,
-      feedback: feedbackChange(
-        comments,
-        awaitingReviewFeedback(published, {
-          reason: readiness.error,
-          rejectedCreationLabel: readiness.rejectedCreationLabel,
-          removedLabels: readinessLabels(writes.removeLabels),
-        }),
-      ),
-    });
-  }
-
-  const supersedingStates = readiness.approved
-    ? stateAppliedAfterReview(result.labels, readiness.reviewEventId, timeline)
-    : [];
-  if (supersedingStates.length > 0) {
-    const superseding = supersedingStates
-      .map((label) => `\`${label}\``)
-      .join(" and ");
-    const writes = stateWrites(supersedingStates);
-    return issueDecision({
-      exitCode: 0,
-      message: `Valid ${result.kind}; ${superseding} superseded ${readiness.label}.`,
-      ...writes,
-      feedback: feedbackChange(
-        comments,
-        awaitingReviewFeedback(published, {
-          reason:
-            supersedingStates.length === 1
-              ? `${superseding} was applied after the review and supersedes its readiness.`
-              : `${superseding} were applied after the review and supersede its readiness.`,
-          removedLabels: readinessLabels(writes.removeLabels),
-        }),
-      ),
-    });
-  }
-
+  const status = contract ? "valid" : "absent";
   return issueDecision({
-    exitCode: 0,
-    message: `Valid ${result.kind}${readiness.approved ? ` with ${readiness.label} bound to ${revision}` : "; awaiting authorized review"}.`,
-    ...stateWrites(readiness.approved ? [readiness.label] : null),
-    feedback: feedbackChange(
-      comments,
-      readiness.approved
-        ? approvedFeedback(published, {
-            label: readiness.label,
-            reviewer: readiness.reviewer,
-            reviewEventId: readiness.reviewEventId,
-            triageRun: readiness.triageRun,
-            reviewAttested: readiness.reviewAttested,
-          })
-        : awaitingReviewFeedback(published, {
-            reason: readiness.rejectionReason,
-            rejectedCreationLabel: readiness.rejectedCreationLabel,
-            removedLabels: readiness.removedLabels,
-          }),
-    ),
+    exitCode: readiness.grant.status === "refused" ? 1 : 0,
+    message: readiness.grant.reason ?? `Valid ${result.kind}.`,
+    feedback: feedbackChange(snapshot, grantFeedback(published, status)),
   });
 }
 
@@ -945,7 +1067,7 @@ function decideCurrentContract(snapshot) {
 function historicalSeamsApproval(snapshot, recorded) {
   const boundary = snapshot.seamsBoundary;
   if (!recorded) return null;
-  if (recorded.format === seamsResultFormat) {
+  if (recorded.seamsExemption) {
     const evidence = recorded.seamsExemption;
     return same(evidence.boundary, boundary) ? evidence : null;
   }
@@ -1046,13 +1168,31 @@ function eventId(event) {
 // result for the same complete revision, or that result's own write time when
 // it was the first. A result that first publishes its revision records `null`,
 // since its own write time is not known before it is written.
-function revisionPublishedAt(recorded, previousFeedback, revision) {
+function revisionPublishedAt(recorded, previousFeedback, revision, source) {
+  if (recorded?.format === verdictFormat)
+    return recorded.contract.status === "valid" &&
+      recorded.revision === revision &&
+      same(recorded.contract.source, source)
+      ? firstPublication(recorded, previousFeedback)
+      : null;
   if (
     !["approved", "awaiting-review"].includes(recorded?.status) ||
     recorded.revision !== revision
   )
     return null;
-  return firstPublication(recorded, previousFeedback);
+  const evidence = attestationPayload(
+    previousFeedback.body,
+    sourceEvidenceMarker,
+  );
+  if (source && evidence && !same(source.edit, evidence.edit)) return null;
+  const publishedAt = firstPublication(recorded, previousFeedback);
+  if (
+    source?.edit.editedAt &&
+    publishedAt &&
+    source.edit.editedAt >= publishedAt
+  )
+    return null;
+  return publishedAt;
 }
 
 // When the previous result's revision was first published. Comments carry
@@ -1072,13 +1212,14 @@ function firstPublication(recorded, previousFeedback) {
 // reads: the notice was first published in a strictly earlier second. The
 // `triage` readiness command waits for the same barrier.
 export function noticePrecedes({ comment, state }, time) {
-  const publishedAt = state ? firstPublication(state, comment) : null;
+  const notice = state?.format === verdictFormat ? state.contract : state;
+  const publishedAt = notice ? firstPublication(notice, comment) : null;
   return Boolean(publishedAt && time && publishedAt < time);
 }
 
 // Whether the snapshot's run is a human readiness trigger the timeline has not
 // recorded yet: a `labeled` event for `state:ready` by a sender other than
-// `github-actions[bot]`, while its re-fetched issue still carries the label and
+// the validator, while its re-fetched issue still carries the label and
 // the label's latest recorded application, by anyone, is not the sender's or a
 // removal is the label's latest recorded change. While the latest feedback
 // awaits review, that application must also follow its observed event: the run
@@ -1087,52 +1228,41 @@ export function noticePrecedes({ comment, state }, time) {
 // re-reads the timeline while this holds, within its bound, and the decision
 // fails closed while it does.
 export function readinessTriggerUnrecorded(snapshot) {
-  const { event, issue, comments } = snapshot;
+  const {
+    event,
+    issue,
+    comments,
+    validatorLogin = actionsValidatorLogin,
+  } = snapshot;
   const trigger = readinessTransitionLabel(event);
   const sender = event.actor?.login;
   if (
     event.kind !== "labeled" ||
     !trigger ||
     !sender ||
-    sender === "github-actions[bot]"
+    matchesResultAccount(sender, validatorLogin)
   ) {
     return false;
   }
   if (!(issue.labels ?? []).map(labelName).includes(trigger)) return false;
-  const recorded = feedbackState(findFeedback(comments)?.body);
+  const recorded = previousState(findFeedback(comments, validatorLogin)?.body);
   const barrier =
-    recorded?.status === "awaiting-review" ? recorded.observedEventId : null;
+    recorded?.format !== verdictFormat && recorded?.status === "awaiting-review"
+      ? recorded.observedEventId
+      : null;
   return !issueTimeline(snapshot).recordsApplication(trigger, sender, barrier);
 }
 
-function issueDecision({
-  exitCode,
-  message,
-  removeLabels = [],
-  addLabels = [],
-  feedback = null,
-}) {
-  return { exitCode, message, removeLabels, addLabels, feedback };
+function issueDecision({ exitCode, message, feedback = null }) {
+  return { exitCode, message, removeLabels: [], addLabels: [], feedback };
 }
 
-// Validates the structure against the authoritative labels. The number of
-// workflow states is not structure: the decision settles it. A `wontfix` that
-// a later state replaces does not make the issue a `wontfix` outcome; without a
-// timeline yet, as when the adapter first reads the issue, it does.
 function assessStructure(snapshot, seamsRequired = false) {
   const { issue, comments } = snapshot;
   const relationships = resolveRelationships(snapshot);
-  const timeline = Array.isArray(snapshot.issueEvents)
-    ? issueTimeline(snapshot)
-    : null;
-  const states = (issue.labels ?? [])
-    .map(labelName)
-    .filter((label) => isWorkflowLabel(label) && !readyLabels.has(label));
   return validate({
     issue,
     seamsRequired,
-    wontfixSettled:
-      !timeline || timeline.latestApplied(states).includes("wontfix"),
     comments,
     blockedBy: relationships.blockedBy,
     parent: relationships.parent,
@@ -1156,7 +1286,10 @@ function snapshotNeeds(snapshot) {
   const result = assessStructure(snapshot);
   return {
     contract: result.valid && result.contract ? result.contract : null,
-    timeline: result.usesWorkflowState,
+    timeline:
+      result.usesWorkflowState ||
+      result.labels.has(readyLabel) ||
+      Boolean(findFeedback(snapshot.comments, snapshot.validatorLogin)),
   };
 }
 
@@ -1172,7 +1305,6 @@ function markdownVisibleText(markdown) {
 
 function validate({
   issue,
-  wontfixSettled,
   comments,
   blockedBy,
   parent,
@@ -1206,8 +1338,7 @@ function validate({
     return outcome("triaged Agent Brief", errors, labels, true);
   }
   if (selected?.type === "issue-body") {
-    validateTriagedLabels(labels, null, errors);
-    validateAgentBrief(body, labels, errors, seamsRequired);
+    validateAgentBrief(body, errors, seamsRequired);
     if (!originalMatches(body, selected.record?.intake))
       errors.push(
         "Keep the authenticated Original request verbatim exactly once at the end of the body.",
@@ -1220,34 +1351,10 @@ function validate({
   const brief = selected
     ? (selected.comment ?? null)
     : latestAgentBrief(comments);
-  const hasTriageCategory = [...labels].some((label) =>
-    categoryLabels.has(label),
-  );
-  // A readiness label beside `wontfix` is decided against the Agent Brief, so
-  // the timeline settles which of the two states stays.
-  if (
-    hasTriageCategory &&
-    labels.has("wontfix") &&
-    wontfixSettled &&
-    !(brief && readinessLabels(labels).length > 0)
-  ) {
-    validateTriagedLabels(labels, null, errors);
-    requireAgentBriefForReadiness(labels, errors);
-    return outcome("triaged wontfix request", errors, labels, true);
-  }
-  if (brief && hasTriageCategory) {
-    validateTriagedLabels(labels, null, errors);
-    validateAgentBrief(brief.body, labels, errors, seamsRequired);
-    return outcome("triaged Agent Brief", errors, labels, true, {
-      type: "comment",
-      comment: brief,
-      body: brief.body ?? "",
-    });
-  }
-
+  const nativeBody = !selected || selected.type === "native";
   const contractKind = identifyContract(sections);
   sections = parseSections(body, contractFields.get(contractKind));
-  if (isSpecification(issue)) {
+  if (nativeBody && isSpecification(issue)) {
     requireSections(
       sections,
       ["Problem Statement", "Solution", "User Stories", "Out of Scope"],
@@ -1266,7 +1373,7 @@ function validate({
     });
   }
 
-  if (!hasTriageCategory && contractKind === "implementation ticket") {
+  if (nativeBody && contractKind === "implementation ticket") {
     errors.push(...relationshipErrors);
     requireSections(sections, ["What to build", "Acceptance criteria"], errors);
     requireSection(sections, "Blocked by", errors, {
@@ -1278,9 +1385,14 @@ function validate({
     });
   }
 
+  // Only content identifies a triaged wontfix outcome. Direct contracts above
+  // retain their kind regardless of state or classification labels.
+  if (labels.has("wontfix") && !brief && !labels.has(readyLabel)) {
+    requireAgentBriefForReadiness(labels, errors);
+    return outcome("triaged wontfix request", errors, labels, true);
+  }
   if (brief) {
-    validateTriagedLabels(labels, null, errors);
-    validateAgentBrief(brief.body, labels, errors, seamsRequired);
+    validateAgentBrief(brief.body, errors, seamsRequired);
     return outcome("triaged Agent Brief", errors, labels, true, {
       type: "comment",
       comment: brief,
@@ -1294,24 +1406,14 @@ function validate({
       ["Steps to reproduce", "Expected behavior", "Actual behavior"],
       errors,
     );
-    validateTriagedLabels(labels, categoryLabel("bug"), errors);
     requireAgentBriefForReadiness(labels, errors);
     return outcome("bug report", errors, labels, true);
   }
 
   if (contractKind === "feature request") {
     requireSections(sections, ["Problem", "Desired outcome"], errors);
-    validateTriagedLabels(labels, categoryLabel("enhancement"), errors);
     requireAgentBriefForReadiness(labels, errors);
     return outcome("feature request", errors, labels, true);
-  }
-
-  if (hasTriageCategory) {
-    validateTriagedLabels(labels, null, errors);
-    errors.push(
-      "Add an Agent Brief for this category-labeled triaged request, or use the matching public bug or feature form.",
-    );
-    return outcome("triaged request", errors, labels, true);
   }
 
   errors.push(
@@ -1320,8 +1422,7 @@ function validate({
   return outcome("issue contract", errors, labels, true);
 }
 
-// Triaged requests, direct specifications and tickets, and unrecognized issues
-// that lose readiness carry one workflow state; Wayfinder issues never gain one.
+// Wayfinder issues do not participate in readiness grants.
 function outcome(kind, errors, labels, usesWorkflowState, contract = null) {
   return {
     valid: errors.length === 0,
@@ -1461,22 +1562,6 @@ function labelName(label) {
   return typeof label === "string" ? label : label.name;
 }
 
-function validateTriagedLabels(labels, expectedCategory, errors) {
-  const carried = [...labels].filter((label) => categoryLabels.has(label));
-  if (carried.length !== 1)
-    errors.push(
-      "Apply exactly one category label: `type:bug` or `type:enhancement`.",
-    );
-  if (
-    expectedCategory &&
-    (carried.length !== 1 || carried[0] !== expectedCategory)
-  ) {
-    errors.push(
-      `Use the \`${expectedCategory}\` category for this issue form.`,
-    );
-  }
-}
-
 function requireAgentBriefForReadiness(labels, errors) {
   if ([...labels].some((label) => readyLabels.has(label))) {
     errors.push(
@@ -1501,7 +1586,7 @@ function latestAgentBrief(comments) {
   return latest;
 }
 
-function validateAgentBrief(body, labels, errors, seamsRequired) {
+function validateAgentBrief(body, errors, seamsRequired) {
   body = normalizeMarkdown(body);
   const heading = agentBriefHeading(body);
   const preamble = agentBriefPreamble(body.slice(0, heading.index));
@@ -1535,10 +1620,6 @@ function validateAgentBrief(body, labels, errors, seamsRequired) {
   const category = normalize(fields.get("category") ?? "");
   if (category && !categories.has(category))
     errors.push("Set the Agent Brief `Category` to `bug` or `enhancement`.");
-  if (category && !labels.has(categoryLabel(category)))
-    errors.push(
-      `Apply the Agent Brief's \`${categoryLabel(category)}\` category label.`,
-    );
 }
 
 function markdownSection(markdown, heading) {
@@ -1634,7 +1715,7 @@ function agentBriefHeading(body) {
 
 // The contract's revision, and the source the published result names: the
 // Agent Brief comment's ID or the issue body, with its last edit time.
-function contractRevision({ bodyRevision }, result) {
+function contractRevision({ bodyRevision, contractSources = null }, result) {
   let source;
   let publishedSource;
   let openingEligible = false;
@@ -1652,7 +1733,11 @@ function contractRevision({ bodyRevision }, result) {
     openingEligible =
       bodyRevision.lastEditedAt == null &&
       result.kind !== "triaged Agent Brief";
-    if (result.kind === "triaged Agent Brief" && bodyRevision.editId) {
+    if (
+      result.kind === "triaged Agent Brief" &&
+      contractSources?.mode === "body" &&
+      bodyRevision.editId
+    ) {
       source.editId = bodyRevision.editId;
       publishedSource.editId = bodyRevision.editId;
     }
@@ -1682,305 +1767,379 @@ function contractRevision({ bodyRevision }, result) {
   };
 }
 
+function publicSource(snapshot, contract) {
+  const comment = contract.comment;
+  const id =
+    contract.type === "issue-body"
+      ? snapshot.bodyRevision.id
+      : String(comment.node_id ?? comment.id);
+  const edit = snapshot.sourceEdits?.[id];
+  return edit
+    ? {
+        type: contract.type,
+        id: contract.type === "issue-body" ? id : String(comment.id),
+        edit,
+      }
+    : null;
+}
+
+function readinessApplication(event) {
+  return event?.event === "labeled" &&
+    event.id != null &&
+    event.actor?.login &&
+    utcTime(event.created_at)
+    ? {
+        id: String(event.id),
+        label: readyLabel,
+        actor: event.actor.login,
+        at: event.created_at,
+      }
+    : null;
+}
+
+const noGrant = {
+  status: "absent",
+  grantor: null,
+  revision: null,
+  source: null,
+  application: null,
+  attestation: null,
+  endedBy: null,
+  reason: null,
+};
+
 function assessReadiness({
   snapshot,
   result,
   timeline,
   previousFeedback,
-  revision,
-  openingEligible,
+  contract,
+  source,
   review,
 }) {
-  const { event: currentEvent, issue, permissions } = snapshot;
-  const currentReadyLabels = [...result.labels].filter((label) =>
-    readyLabels.has(label),
-  );
-  const latestEvent = timeline.latestReadinessTransition();
-  const observedEvent = timeline.latestObservedTransition();
-  const observedEventId =
-    observedEvent?.id == null ? null : String(observedEvent.id);
-  const recorded = feedbackState(previousFeedback?.body);
-  const deletedBrief = supersedingDeletedBrief(currentEvent, result);
-  const sourceInvalidation =
-    deletedBrief ?? recorded?.sourceInvalidation ?? null;
-  if (deletedBrief && recorded?.sourceInvalidation !== deletedBrief) {
-    return {
-      valid: false,
-      observedEventId,
-      sourceInvalidation,
-      error:
-        "Deleting a newer Agent Brief invalidated the restored contract source. Review the published revision again.",
+  const recorded = previousState(previousFeedback?.body);
+  const sourceInvalidation = recorded?.sourceInvalidation ?? null;
+  if (!timeline) return { grant: noGrant, sourceInvalidation };
+  const hasReady = result.labels.has(readyLabel);
+  const creation =
+    result.valid && contract
+      ? creationLabelEvent(
+          snapshot.event,
+          snapshot.issue,
+          result,
+          hasReady && readyLabel,
+          timeline,
+          contract.openingEligible,
+        )
+      : null;
+  const applicationEvent = creation ?? timeline.latestReadinessTransition();
+  const application = hasReady ? readinessApplication(applicationEvent) : null;
+  const previous =
+    recorded?.grant ??
+    (result.valid
+      ? legacyGrant(snapshot, recorded, contract, source, timeline)
+      : null);
+  const ending =
+    previous?.status === "current"
+      ? grantEnding(
+          snapshot,
+          result,
+          contract,
+          source,
+          previous,
+          previousFeedback,
+          timeline,
+        )
+      : null;
+  const changed = ending?.kind === "source-changed";
+  const invalidation = changed
+    ? ending.id.startsWith("deleted-comment:") ||
+      ending.id.startsWith("source-change:")
+      ? ending.id
+      : `source-change:${digest(ending.id).slice(7)}`
+    : ((result.valid
+        ? supersedingDeletion(snapshot, result, recorded)
+        : null) ?? sourceInvalidation);
+  let grant = previous ?? noGrant;
+  if (ending)
+    grant = {
+      ...previous,
+      status: changed ? "stale" : "withdrawn",
+      endedBy: ending,
+      reason: changed
+        ? "The selected contract source changed. Review the published revision and reapply readiness."
+        : "Readiness was removed.",
     };
-  }
-  // A human readiness trigger the timeline has not recorded yet is never
-  // reviewed from the timeline, not even as a recorded approval.
-  if (readinessTriggerUnrecorded(snapshot)) {
+
+  // An absent timeline entry cannot replace a known application or grant.
+  if (
+    (hasReady && (!application || readinessTriggerUnrecorded(snapshot))) ||
+    (!hasReady && grant.status === "current")
+  ) {
+    if (!result.valid && grant.status === "absent")
+      return { grant, sourceInvalidation: invalidation };
     return {
-      valid: false,
-      observedEventId,
-      sourceInvalidation,
+      grant: noGrant,
+      sourceInvalidation: invalidation,
       error: missingLabelEventError,
     };
   }
-  const creationEvent = creationLabelEvent(
-    currentEvent,
-    issue,
-    result,
-    currentReadyLabels[0],
-    timeline,
-    openingEligible,
-  );
-  const labelEvent =
-    creationEvent ??
-    (currentReadyLabels.length === 1 &&
-    latestEvent?.event === "labeled" &&
-    latestEvent.label?.name === currentReadyLabels[0]
-      ? latestEvent
-      : null);
-  const approval = currentApproval(
-    recorded,
-    revision,
-    currentReadyLabels[0],
-    timeline,
-  );
-  const grant =
-    approval ??
-    readinessGrant(
-      recorded,
-      previousFeedback,
+  // The timeline can finish recording the same authenticated opening
+  // application after the opening payload already established its grant.
+  if (
+    ["current", "refused"].includes(grant.status) &&
+    application &&
+    timeline.namesOpeningApplication(grant.application, application)
+  )
+    grant = { ...grant, application };
+  if (!hasReady || grant.application?.id === application.id)
+    return {
+      grant,
+      sourceInvalidation: invalidation,
+      rejectedCreationLabel: recorded?.rejectedCreationLabel,
+    };
+
+  const revision = contract?.revision ?? null;
+  const refuse = (reason, rejectedCreationLabel = null) => ({
+    grant: {
+      ...noGrant,
+      status: "refused",
       revision,
-      currentReadyLabels,
-      labelEvent,
-      timeline,
+      source,
+      application,
+      reason,
+    },
+    sourceInvalidation: invalidation,
+    rejectedCreationLabel,
+  });
+  if (!result.valid || !contract || !source)
+    return refuse(
+      "Readiness requires a valid contract with an authenticated selected source.",
     );
-  if (grant.candidate) {
-    if (!grant.valid)
-      return {
-        valid: false,
-        error: grant.error,
-        observedEventId,
-        sourceInvalidation,
-      };
-    if (
-      result.kind === "triaged Agent Brief" &&
-      result.contract.type === "issue-body" &&
-      isFactoryTriageAuthor(grant.reviewer, snapshot.triageResult)
-    ) {
-      const association = bodyTriageAssociation(
-        snapshot,
-        contractRevision(snapshot, result),
-      );
-      if (!association || !same(recorded?.factoryTriage, association))
-        return {
-          valid: false,
-          error:
-            "Factory proof changed or has not been evaluated in this body's revision notice; publish matching proof, wait for its notice and request fresh acceptance.",
-          observedEventId,
-          sourceInvalidation,
-        };
-      const proofNotice =
-        snapshot.contractSources?.record?.publication?.noticedAt;
-      if (
-        !proofNotice ||
-        !noticePrecedes(
-          { comment: previousFeedback, state: { publishedAt: proofNotice } },
-          labelEvent?.created_at,
-        )
-      )
-        return {
-          valid: false,
-          error:
-            "Wait for the matching factory proof notice before requesting acceptance of this body.",
-          observedEventId,
-          sourceInvalidation,
-        };
-    }
-    const authority = isFactoryTriageAuthor(
-      grant.reviewer,
-      snapshot.triageResult,
-    )
-      ? triageAuthority(snapshot, result, grant.reviewer)
-      : reviewerAuthority(permissions, grant.reviewer);
-    if (!authority.authorized) {
-      const error = authority.error
-        ? `Could not verify @${grant.reviewer}'s review authority: ${authority.error}`
+  const publication = revisionPublishedAt(
+    recorded,
+    previousFeedback,
+    revision,
+    source,
+  );
+  if (
+    !creation &&
+    (changed ||
+      !noticePrecedes(
+        {
+          comment: previousFeedback,
+          state: publication && { publishedAt: publication },
+        },
+        application.at,
+      ) ||
+      !timeline.follows(
+        application.id,
+        recorded?.observedEventId ?? recorded?.reviewEventId,
+      ))
+  )
+    return refuse(
+      "Wait for the validator to publish the exact contract revision before applying readiness, then review that revision and apply the label again.",
+    );
+
+  const factory = isFactoryTriageAuthor(
+    application.actor,
+    snapshot.triageResult,
+  );
+  const authority = factory
+    ? triageAuthority(snapshot, result, application.actor)
+    : applicationEvent.actor.bot || application.actor.endsWith("[bot]")
+      ? { authorized: false }
+      : reviewerAuthority(snapshot.permissions, application.actor);
+  if (!authority.authorized)
+    return refuse(
+      authority.error
+        ? `Could not verify @${application.actor}'s review authority: ${authority.error}`
         : (authority.refusal ??
-          `@${grant.reviewer} is not authorized to grant readiness. Use a repository admin, maintainer, or collaborator with the triage role.`);
-      return {
-        valid: false,
-        observedEventId,
-        sourceInvalidation,
-        error,
-        rejectedCreationLabel:
-          !authority.error && creationEvent ? grant.label : null,
-      };
-    }
-    // The factory's readiness on a direct contract follows a notice that named
-    // the same valid review attestation of this revision, published in an
-    // earlier second. A recorded approval already passed that barrier.
-    if (authority.reviewAttested) {
-      const noticed = recorded?.factoryReview;
-      if (
-        recorded?.revision !== revision ||
-        !noticed ||
-        noticed.refusal !== null ||
-        !same(noticed.attestation, review.attestation) ||
-        (!approval &&
-          !noticePrecedes(
-            { comment: previousFeedback, state: noticed },
-            labelEvent?.created_at,
-          ))
+            `@${application.actor} is not authorized to grant readiness. Use a repository admin, maintainer, or collaborator with the triage role.`),
+      !authority.error && creation ? readyLabel : null,
+    );
+
+  let attestation = null;
+  if (authority.reviewAttested) {
+    const noticed = recorded?.factoryReview;
+    if (
+      recorded?.revision !== revision ||
+      !noticed ||
+      noticed.refusal !== null ||
+      !same(noticed.attestation, review.attestation) ||
+      !noticePrecedes(
+        { comment: previousFeedback, state: noticed },
+        application.at,
       )
-        return {
-          valid: false,
-          error:
-            "Wait for the validator's notice naming the factory review attestation of this revision before applying readiness, then apply it again.",
-          observedEventId,
-          sourceInvalidation,
-        };
-    }
-    // A new grant to a direct contract waits for a well-formed footprint and,
-    // for a specification, for every superseded issue's fate.
-    const supersession = snapshot.supersession;
-    const refusal = approval
-      ? null
-      : (footprintRefusal(
-          result.kind,
-          result.contract.body,
-          snapshot.repository,
-        ) ??
-        (result.kind !== "specification"
-          ? null
-          : !supersession
-            ? "The fates of the issues this specification supersedes were not read."
-            : supersession.error
-              ? `Could not read the fates of the issues this specification supersedes: ${supersession.error}`
-              : supersessionRefusal(
-                  supersession.unfated,
-                  snapshot.repository,
-                )));
-    if (refusal)
-      return {
-        valid: false,
-        observedEventId,
-        sourceInvalidation,
-        error: refusal,
-      };
-    return {
-      valid: true,
-      approved: true,
-      label: grant.label,
-      reviewer: grant.reviewer,
-      reviewEventId: grant.reviewEventId,
-      triageRun: authority.run ?? null,
-      reviewAttested: Boolean(authority.reviewAttested),
-      observedEventId,
-      sourceInvalidation,
-    };
+    )
+      return refuse(
+        "Wait for the validator's notice naming the factory review attestation of this revision before applying readiness, then apply it again.",
+      );
+    attestation = review.attestation;
+  } else if (factory && result.contract.type === "issue-body") {
+    const association = bodyTriageAssociation(snapshot, contract);
+    if (!association || !same(recorded?.factoryTriage, association))
+      return refuse(
+        "Factory proof changed or has not been evaluated in this body's revision notice; publish matching proof, wait for its notice and request fresh acceptance.",
+      );
+    const proofNotice =
+      snapshot.contractSources?.record?.publication?.noticedAt;
+    if (!proofNotice || proofNotice >= application.at)
+      return refuse(
+        "Wait for the matching factory proof notice before requesting acceptance of this body.",
+      );
+    attestation = association.attestation;
   }
 
-  if (currentReadyLabels.length === 0) {
-    const rejectionReason =
-      recorded?.status === "awaiting-review" &&
-      recorded.revision === revision &&
-      recorded.rejectionReason &&
-      timeline.rejectionUnchanged(
-        recorded.observedEventId,
-        recorded.rejectedCreationLabel,
-      )
-        ? recorded.rejectionReason
-        : null;
-    return {
-      valid: true,
-      approved: false,
-      observedEventId,
-      sourceInvalidation,
-      rejectionReason,
-      rejectedCreationLabel: rejectionReason
-        ? recorded.rejectedCreationLabel
-        : null,
-      removedLabels: rejectionReason ? removedLabelsIn(previousFeedback) : [],
-    };
-  }
-
+  const refusal =
+    footprintRefusal(result.kind, result.contract.body, snapshot.repository) ??
+    (result.kind === "specification"
+      ? supersessionRefusal(snapshot.supersession, snapshot.repository)
+      : null);
+  if (refusal) return refuse(refusal);
   return {
-    valid: false,
-    observedEventId,
-    sourceInvalidation,
-    error:
-      "Readiness is not bound to an authorized review of the current contract revision. Remove the stale attempt and review the published revision again.",
+    grant: {
+      ...noGrant,
+      status: "current",
+      grantor: application.actor,
+      revision,
+      source,
+      application,
+      attestation,
+    },
+    sourceInvalidation: invalidation,
   };
 }
 
-function readinessGrant(
-  recorded,
-  previousFeedback,
-  revision,
-  currentReadyLabels,
-  labelEvent,
-  timeline,
-) {
-  if (currentReadyLabels.length !== 1) return { candidate: false };
-  const label = currentReadyLabels[0];
-  if (!labelEvent || labelEvent.id == null || labelEvent.event !== "labeled") {
-    return {
-      candidate: true,
-      valid: false,
-      error: missingLabelEventError,
-    };
-  }
-  const reviewer = labelEvent.actor?.login;
-  if (!reviewer)
-    return {
-      candidate: true,
-      valid: false,
-      error: "The readiness event does not identify its actor.",
-    };
-  const reviewEventId = String(labelEvent.id);
-  const openingReview = labelEvent.opening === true;
-  const followsApprovedRevision =
-    recorded?.status === "approved" &&
-    recorded.revision === revision &&
-    timeline.follows(reviewEventId, recorded.reviewEventId);
-  const followsAwaitingRevision =
-    recorded?.status === "awaiting-review" &&
-    recorded.revision === revision &&
-    noticePrecedes(
-      { comment: previousFeedback, state: recorded },
-      labelEvent.created_at,
-    ) &&
-    timeline.follows(reviewEventId, recorded.observedEventId);
-  const followsRevisionNotice =
-    followsApprovedRevision || followsAwaitingRevision;
-  if (!openingReview && !followsRevisionNotice) {
-    return {
-      candidate: true,
-      valid: false,
-      error:
-        "Wait for the validator to publish the exact contract revision before applying readiness, then review that revision and apply the label again.",
-    };
-  }
-  return { candidate: true, valid: true, label, reviewer, reviewEventId };
-}
-
-function currentApproval(recorded, revision, label, timeline) {
+// A legacy approval can carry only when its granting event and selected edit
+// are still provable. Historical proof without these facts stays historical.
+function legacyGrant(snapshot, recorded, contract, source, timeline) {
   if (
     recorded?.status !== "approved" ||
-    recorded.revision !== revision ||
-    recorded.label !== label ||
-    !recorded.reviewer ||
-    !recorded.reviewEventId ||
-    !timeline.isCurrentReview(recorded.reviewEventId, label)
-  ) {
+    !source ||
+    recorded.revision !== contract?.revision ||
+    recorded.label !== readyLabel ||
+    !recorded.reviewer
+  )
     return null;
-  }
+  const application = timeline.application(
+    recorded.reviewEventId,
+    recorded.reviewer,
+  );
+  const previous = attestationPayload(
+    findFeedback(snapshot.comments, snapshot.validatorLogin)?.body,
+    sourceEvidenceMarker,
+  );
+  const exactEdit =
+    previous?.edit ??
+    (recorded.source?.editId
+      ? { id: recorded.source.editId, editedAt: recorded.source.editedAt }
+      : null);
+  const noticedAt = recorded.evaluatedAt ?? recorded.publishedAt;
+  // Old notices without exact identities can carry only an edit strictly
+  // before the recorded evaluation. Equal-second edits cannot prove it.
+  const unchanged = exactEdit
+    ? same(exactEdit, source.edit)
+    : source.edit.editedAt === null ||
+      (noticedAt && source.edit.editedAt < noticedAt);
+  if (!application || application.actor !== recorded.reviewer || !unchanged)
+    return null;
+  const factory = isFactoryTriageAuthor(
+    recorded.reviewer,
+    snapshot.triageResult,
+  );
+  const proof =
+    recorded.factoryReview?.refusal === null
+      ? recorded.factoryReview.attestation
+      : recorded.factoryTriage?.attestation;
+  const attestation = factory && proof?.edit ? proof : null;
   return {
-    candidate: true,
-    valid: true,
-    label: recorded.label,
-    reviewer: recorded.reviewer,
-    reviewEventId: recorded.reviewEventId,
+    ...noGrant,
+    status: "current",
+    grantor: recorded.reviewer,
+    revision: recorded.revision,
+    source,
+    application,
+    attestation,
   };
+}
+
+function grantEnding(
+  snapshot,
+  result,
+  contract,
+  source,
+  grant,
+  feedback,
+  timeline,
+) {
+  const removed = timeline.firstRemovalAfter(grant.application.id);
+  const transition = selectedSourceTransition(snapshot, result, feedback);
+  const previous = grant.source;
+  let replacement = transition;
+  if (
+    !result.valid ||
+    grant.revision !== contract?.revision ||
+    !same(previous, source)
+  ) {
+    const comment = snapshot.event?.comment;
+    const previousComment =
+      previous.type === "comment"
+        ? snapshot.comments.find(({ id }) => String(id) === previous.id)
+        : null;
+    const previousNode = previousComment?.node_id ?? previous.id;
+    const edits = snapshot.sourceHistory?.[previousNode]?.edits ?? [];
+    const baseline = edits.findIndex(({ id }) => id === previous.edit.id);
+    const firstEdit =
+      previous.edit.editedAt === null
+        ? edits.at(-1)
+        : baseline > 0
+          ? edits[baseline - 1]
+          : null;
+    if (firstEdit) replacement = firstSourceChange(replacement, firstEdit);
+    if (source && !same(previous, source)) {
+      const currentComment = result.contract?.comment;
+      const at =
+        source.edit.editedAt ??
+        currentComment?.created_at ??
+        currentComment?.createdAt;
+      if (at && at >= grant.application.at)
+        replacement = firstSourceChange(replacement, {
+          id: source.edit.id,
+          editedAt: at,
+        });
+    }
+    const deleted =
+      snapshot.event?.kind === "commentDeleted" &&
+      previous.type === "comment" &&
+      (String(comment?.id) === previous.id ||
+        (comment?.body &&
+          agentBriefHeading(comment.body) &&
+          BigInt(comment.id) > BigInt(previous.id)));
+    replacement ??= {
+      id: deleted
+        ? `deleted-comment:${comment.nodeId ?? comment.id}`
+        : `source-change:${digest(JSON.stringify({ previous, source })).slice(7)}`,
+      editedAt: snapshot.evaluatedAt,
+    };
+  }
+  if (removed && (!replacement || removed.created_at < replacement.editedAt))
+    return {
+      kind: "ready-removed",
+      id: String(removed.id),
+      at: removed.created_at,
+    };
+  return (
+    replacement && {
+      kind: "source-changed",
+      id: replacement.id,
+      at: replacement.editedAt,
+    }
+  );
+}
+
+function firstSourceChange(previous, next) {
+  return previous && previous.editedAt <= next.editedAt ? previous : next;
 }
 
 // The creation snapshot's review of an unedited direct contract, for either the
@@ -2032,20 +2191,6 @@ function openingReviewId(issue) {
   return `opened:${issue.node_id ?? issue.id ?? issue.number}:${issue.created_at ?? "unknown"}`;
 }
 
-function supersedingDeletedBrief(currentEvent, result) {
-  if (
-    currentEvent.kind !== "commentDeleted" ||
-    result.contract.type !== "comment" ||
-    !agentBriefHeading(currentEvent.comment?.body ?? "")
-  ) {
-    return null;
-  }
-  const deleted = currentEvent.comment;
-  return latestAgentBrief([result.contract.comment, deleted]) === deleted
-    ? `deleted-comment:${deleted.nodeId ?? deleted.id}`
-    : null;
-}
-
 // Readiness the factory's triage run applied. It counts when the
 // current contract is the Agent Brief the factory's account posted as that
 // run's triage result, which names the run on exactly one marked line, and the
@@ -2054,7 +2199,6 @@ function supersedingDeletedBrief(currentEvent, result) {
 // Refusals name `reviewer` as GitHub reports it, not the configured spelling.
 function triageAuthority(snapshot, result, reviewer) {
   const { issue, triageResult } = snapshot;
-  const { marker } = triageResult;
   if (directContractKinds.includes(result.kind)) {
     const contract = contractRevision(snapshot, result);
     const review = factoryReview(snapshot, result, contract);
@@ -2080,12 +2224,21 @@ function triageAuthority(snapshot, result, reviewer) {
     };
   }
   const brief = result.contract.comment;
-  const runs =
-    brief &&
-    isFactoryTriageAuthor((brief.user ?? brief.author)?.login, triageResult)
-      ? markedRuns(brief.body, marker)
-      : [];
-  const run = runs.length === 1 ? runs[0] : null;
+  const edit =
+    snapshot.sourceEdits?.[
+      String(brief?.node_id ?? brief?.nodeId ?? brief?.id)
+    ];
+  if (!edit || edit.editedAt !== null)
+    return {
+      authorized: false,
+      refusal: `@${reviewer}'s selected Agent Brief lacks authenticated unedited publication proof. An edited brief requires an independent person to review the current revision.${attestationNote}`,
+    };
+  const run = isFactoryTriageAuthor(
+    (brief.user ?? brief.author)?.login,
+    triageResult,
+  )
+    ? canonWriterRun(brief.body)
+    : null;
   if (!run)
     return {
       authorized: false,
@@ -2093,13 +2246,13 @@ function triageAuthority(snapshot, result, reviewer) {
     };
   if (!isFactoryTriageAuthor(issue.user?.login, triageResult))
     return { authorized: true, run };
-  const writers = markedRuns(issue.body, marker);
-  if (writers.length !== 1 || !writers[0])
+  const writer = canonWriterRun(issue.body);
+  if (!writer)
     return {
       authorized: false,
       refusal: `The factory opened this issue without naming the run that wrote it, so its triage run ${run} cannot accept the brief. A person must review it.`,
     };
-  if (writers[0] === run)
+  if (writer === run)
     return {
       authorized: false,
       refusal: `The factory's triage run ${run} wrote this issue, so it cannot accept the brief. A person must review it.`,
@@ -2117,7 +2270,7 @@ function reviewAttestations(comments) {
 // The factory review attestation a direct contract's evaluation observes: the
 // latest one the configured triage author posted, with the reason it backs no
 // readiness of the current revision, or `refusal: null` when it does. It must
-// be unedited, carry one run marker naming the run it attests, name this
+// be unedited, carry the attestation's own run, name this
 // repository, issue, revision and body source, and come from a run that did not
 // write the issue, as the triage result's writer rule decides. `null` without a
 // factory triage configuration, for any other kind, or when the author posted
@@ -2137,30 +2290,28 @@ function factoryReview(snapshot, result, contract) {
     snapshot.sourceEdits?.[
       String(comment.node_id ?? comment.nodeId ?? comment.id)
     ] ?? null;
-  const run = markedRun(comment.body, triageResult.marker);
-  const writers = isFactoryTriageAuthor(issue.user?.login, triageResult)
-    ? markedRuns(issue.body, triageResult.marker)
-    : null;
+  const run =
+    typeof payload?.run === "string" && payload.run.trim() ? payload.run : null;
+  const factoryOpened = isFactoryTriageAuthor(issue.user?.login, triageResult);
+  const writer = factoryOpened ? canonWriterRun(issue.body) : null;
   const refusal = !edit
     ? "Its edit history was not read, so it cannot be shown unedited."
     : edit.editedAt !== null
       ? "It was edited after posting; post a new attestation instead."
-      : !run
-        ? `It carries no single line marked \`${triageResult.marker}\` naming its run.`
-        : (verifyReviewAttestation(comment.body, {
-            repository: snapshot.repository,
-            issue: String(issue.node_id ?? issue.nodeId),
-            run,
-            revision: contract.revision,
-            source: contract.source,
-          }) ??
-          (writers && (writers.length !== 1 || !writers[0])
-            ? `The factory opened this issue without naming the run that wrote it, so its triage run ${run} cannot accept it.`
-            : writers?.[0] === run
-              ? `The factory's triage run ${run} wrote this issue, so it cannot accept it.`
-              : null));
+      : (verifyReviewAttestation(comment.body, {
+          repository: snapshot.repository,
+          issue: String(issue.node_id ?? issue.nodeId),
+          run,
+          revision: contract.revision,
+          source: contract.source,
+        }) ??
+        (factoryOpened && !writer
+          ? `The factory opened this issue without naming the run that wrote it, so its triage run ${run} cannot accept it.`
+          : writer === run
+            ? `The factory's triage run ${run} wrote this issue, so it cannot accept it.`
+            : null));
   return {
-    run: typeof payload?.run === "string" ? payload.run : null,
+    run,
     revision: /^sha256:[a-f0-9]{64}$/.test(payload?.revision ?? "")
       ? payload.revision
       : null,
@@ -2210,24 +2361,6 @@ function publishedReview(review, recorded, previousFeedback) {
   };
 }
 
-// The run each line of `markdown` marked with the factory's triage-result
-// `marker` names, as `<!-- <marker> {"run":"<run>"} -->` on a line of its own,
-// or `null` for a marked line that names no run.
-function markedRuns(markdown, marker) {
-  const prefix = `<!-- ${marker} `;
-  return normalizeMarkdown(markdown ?? "")
-    .split("\n")
-    .filter((line) => line.startsWith(prefix) && line.endsWith(" -->"))
-    .map((line) => {
-      try {
-        const { run } = JSON.parse(line.slice(prefix.length, -4)) ?? {};
-        return typeof run === "string" && run.trim() ? run : null;
-      } catch {
-        return null;
-      }
-    });
-}
-
 function reviewerAuthority(permissions, login) {
   const permission =
     permissions && Object.hasOwn(permissions, login)
@@ -2244,29 +2377,146 @@ function reviewerAuthority(permissions, login) {
 // of an opening event. A `labeled` run reviews from the creation snapshot only
 // when the opener is that label event's actor, so the opener's role is read
 // whenever it can decide the outcome.
-function reviewerLogins({ event, comments, issueEvents }) {
+function reviewerLogins(snapshot) {
+  const { event, issue, comments, validatorLogin, triageResult } = snapshot;
+  const recorded = previousState(findFeedback(comments, validatorLogin)?.body);
+  const candidate = issueTimeline(snapshot).latestReadinessTransition();
   const logins = new Set();
-  for (const candidate of issueEvents) {
-    if (isReadinessTransition(candidate) && candidate.actor?.login)
-      logins.add(candidate.actor.login);
+  if (issue.labels.map(labelName).includes(readyLabel)) {
+    const login =
+      candidate?.event === "labeled"
+        ? candidate.actor?.login
+        : event.kind === "opened"
+          ? event.actor?.login
+          : null;
+    if (
+      login &&
+      eventId(candidate) !==
+        (recorded?.grant?.application?.id ?? recorded?.reviewEventId)
+    )
+      logins.add(login);
   }
-  const recordedReviewer = feedbackState(
-    findFeedback(comments)?.body,
-  )?.reviewer;
-  if (recordedReviewer) logins.add(recordedReviewer);
-  if (event.kind === "opened" && event.actor?.login)
-    logins.add(event.actor.login);
-  return [...logins];
+  if (snapshot.seamsBoundary && !recorded?.seamsExemption && recorded?.reviewer)
+    logins.add(recorded.reviewer);
+  return [...logins].filter(
+    (login) => !isFactoryTriageAuthor(login, triageResult),
+  );
 }
 
 // The validator's latest result on an issue: the latest marked comment by
-// `github-actions[bot]`, with its state, `null` when the line is missing,
+// the selected account, with its state, `null` when the line is missing,
 // malformed or of an unknown format. Comments carry their author as `user`, as
 // GitHub's REST API names it, or as `author`, as Postern's port does. The
 // `triage` readiness command reads results through this function.
-export function issueContractResult(comments) {
-  const comment = findFeedback(comments ?? []) ?? null;
-  return { comment, state: feedbackState(comment?.body) };
+export function issueContractResult(
+  comments,
+  validatorLogin = actionsValidatorLogin,
+) {
+  const comment = findFeedback(comments ?? [], validatorLogin) ?? null;
+  const state = feedbackState(comment?.body);
+  return {
+    comment,
+    state:
+      state?.format === verdictFormat && !validVerdict(state) ? null : state,
+  };
+}
+
+// The published schema uses this subset of JSON Schema. Keep the schema as
+// the source of the rules and let the standalone reader run without npm.
+const verdictSchemaKeywords = new Set([
+  "$schema",
+  "$id",
+  "$defs",
+  "title",
+  "$ref",
+  "type",
+  "const",
+  "enum",
+  "properties",
+  "required",
+  "additionalProperties",
+  "items",
+  "uniqueItems",
+  "minLength",
+  "pattern",
+  "allOf",
+  "oneOf",
+  "not",
+  "if",
+  "then",
+]);
+
+function matchesVerdictSchema(value, rule) {
+  if (Object.keys(rule).some((keyword) => !verdictSchemaKeywords.has(keyword)))
+    throw new Error("The verdict schema uses an unsupported keyword.");
+  if (rule.$ref) {
+    const definition =
+      verdictSchema.$defs[rule.$ref.replace(/^#\/\$defs\//, "")];
+    if (!definition || !matchesVerdictSchema(value, definition)) return false;
+  }
+  const type =
+    value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  if (rule.type && ![rule.type].flat().includes(type)) return false;
+  if (Object.hasOwn(rule, "const") && !isDeepStrictEqual(value, rule.const))
+    return false;
+  if (rule.enum && !rule.enum.some((item) => isDeepStrictEqual(item, value)))
+    return false;
+  if (typeof value === "string") {
+    if (rule.minLength && [...value].length < rule.minLength) return false;
+    if (rule.pattern && !new RegExp(rule.pattern, "u").test(value))
+      return false;
+  }
+  if (Array.isArray(value)) {
+    if (
+      rule.items &&
+      !value.every((item) => matchesVerdictSchema(item, rule.items))
+    )
+      return false;
+    if (
+      rule.uniqueItems &&
+      value.some((item, index) =>
+        value
+          .slice(0, index)
+          .some((previous) => isDeepStrictEqual(item, previous)),
+      )
+    )
+      return false;
+  }
+  if (type === "object") {
+    if (rule.required?.some((key) => !Object.hasOwn(value, key))) return false;
+    const properties = rule.properties ?? {};
+    for (const [key, field] of Object.entries(value)) {
+      if (Object.hasOwn(properties, key)) {
+        if (!matchesVerdictSchema(field, properties[key])) return false;
+      } else if (rule.additionalProperties === false) return false;
+    }
+  }
+  if (rule.allOf?.some((part) => !matchesVerdictSchema(value, part)))
+    return false;
+  if (
+    rule.oneOf &&
+    rule.oneOf.filter((part) => matchesVerdictSchema(value, part)).length !== 1
+  )
+    return false;
+  if (rule.not && matchesVerdictSchema(value, rule.not)) return false;
+  if (
+    rule.if &&
+    matchesVerdictSchema(value, rule.if) &&
+    !matchesVerdictSchema(value, rule.then)
+  )
+    return false;
+  return true;
+}
+
+function validVerdict(state) {
+  if (!matchesVerdictSchema(state, verdictSchema)) return false;
+  const { grant, contract } = state;
+  return (
+    grant.status !== "current" ||
+    (grant.grantor === grant.application.actor &&
+      grant.revision === contract.revision &&
+      isDeepStrictEqual(grant.source, contract.source))
+  );
 }
 
 // A result's state. A line without `format` is the earlier unversioned record,
@@ -2283,6 +2533,14 @@ function feedbackState(body) {
     return null;
   }
   if (!state || typeof state !== "object" || Array.isArray(state)) return null;
+  if (state.format === verdictFormat)
+    return state.contract &&
+      state.evaluation &&
+      state.grant &&
+      state.observation &&
+      (!state.seamsExemption || validSeamsExemption(state.seamsExemption))
+      ? state
+      : null;
   // Read stored approvals in today's vocabulary, without changing timeline
   // transition handling. Written results retain the current canonical names.
   state.label = canonicalLabelName(state.label);
@@ -2337,6 +2595,19 @@ function feedbackState(body) {
     : state;
 }
 
+// Legacy notices remain readable for revision barriers and retained proofs.
+function previousState(body) {
+  const state = feedbackState(body);
+  if (state?.format !== verdictFormat) return state;
+  return {
+    ...state,
+    ...state.evaluation,
+    revision: state.contract.revision,
+    publishedAt: state.contract.publishedAt,
+    rejectedCreationLabel: state.contract.rejectedCreationLabel,
+  };
+}
+
 function feedbackStateLine(body = "") {
   return (
     normalizeMarkdown(body)
@@ -2353,47 +2624,21 @@ function readinessLabels(labels) {
   return [...labels].filter((label) => readyLabels.has(label));
 }
 
-// The label writes that leave the issue one workflow state: the `kept` states
-// when the decision names them, otherwise the non-readiness state applied
-// latest. States the timeline cannot order yet all stay. An issue left with
-// none gets `state:triage`, whether or not it has carried a state before.
-function settledStates(labels, timeline, kept = null) {
-  const states = [...labels].filter(isWorkflowLabel);
-  const staying =
-    kept ??
-    timeline.latestApplied(states.filter((label) => !readyLabels.has(label)));
-  return {
-    removeLabels: states.filter((label) => !staying.includes(label)),
-    addLabels: staying.length > 0 ? [] : [fallbackState],
-  };
-}
-
-// The non-readiness states applied after the review, which supersede it: the
-// latest such state when there are several.
-function stateAppliedAfterReview(labels, reviewEventId, timeline) {
-  return timeline.latestApplied(
-    [...labels].filter(
-      (label) =>
-        isWorkflowLabel(label) &&
-        !readyLabels.has(label) &&
-        !timeline.isValidatorFallback(label) &&
-        timeline.appliedAfter(label, reviewEventId),
-    ),
-  );
-}
-
 // The validator's own removal of a label, which cleans up a recorded decision.
-function isValidatorRemoval(candidate) {
+function isValidatorRemoval(candidate, validatorLogin) {
   return (
     candidate.event === "unlabeled" &&
-    candidate.actor?.login === "github-actions[bot]"
+    matchesResultAccount(candidate.actor?.login, validatorLogin)
   );
 }
 
 // A readiness transition a result observes: any but the validator's own
 // removal.
-function isObservedTransition(candidate) {
-  return isReadinessTransition(candidate) && !isValidatorRemoval(candidate);
+function isObservedTransition(candidate, validatorLogin) {
+  return (
+    isReadinessTransition(candidate) &&
+    !isValidatorRemoval(candidate, validatorLogin)
+  );
 }
 
 function isReadinessTransition(candidate) {
@@ -2403,213 +2648,76 @@ function isReadinessTransition(candidate) {
   );
 }
 
-// The one owner of every "did A happen after B" question about issue events,
-// including which transition is latest and what the creation snapshot holds.
-// It follows the one ordering rule: the timeline's order decides when GitHub
-// has recorded both events. A carried label whose application it has not
-// recorded follows every recorded event only when its latest recorded change
-// is a removal or nothing. A label the issue was opened with is the exception.
-// A non-readiness workflow state's recorded changes include those recorded
-// under a former name that is no longer a live label, before the first change
-// recorded under its current name. Timestamps are used only for what has no timeline position (the feedback
-// comment and Agent Brief comments) and to recognize labels applied at creation.
-// The creation snapshot (this issue's own `opened:` review ID and the labels it
-// was opened with) is at position zero and the Nth event at position N. Agent
-// Brief comments are ordered among themselves by comment ID, in
-// `latestAgentBrief`.
-function issueTimeline({ event, issue, issueEvents, repositoryLabels }) {
+// Timeline position decides the order of ready applications and removals.
+// The authenticated creation application stands before all timeline events.
+function issueTimeline({
+  event,
+  issue,
+  issueEvents,
+  validatorLogin = actionsValidatorLogin,
+}) {
   if (!Array.isArray(issueEvents))
     throw new Error("The snapshot does not include the issue-event timeline.");
   const openingId = openingReviewId(issue);
-  const liveLabels = new Set(repositoryLabels);
-  // Keep event objects and positions intact, including readiness transitions.
-  // Only non-readiness workflow history can belong to an in-place rename.
-  const historyLabels = issueEvents.map((candidate, index) => {
-    const name = candidate.label?.name;
-    const canonical = canonicalLabelName(name);
-    if (
-      !Array.isArray(repositoryLabels) ||
-      !["labeled", "unlabeled"].includes(candidate.event) ||
-      name === canonical ||
-      !isWorkflowLabel(canonical) ||
-      readyLabels.has(canonical) ||
-      liveLabels.has(name)
-    )
-      return name;
-    const firstCurrent = issueEvents.findIndex(
-      (entry) =>
-        ["labeled", "unlabeled"].includes(entry.event) &&
-        entry.label?.name === canonical,
-    );
-    return firstCurrent < 0 || index < firstCurrent ? canonical : name;
-  });
+  const transitions = issueEvents.filter(isReadinessTransition);
+  const latest = transitions.at(-1) ?? null;
 
-  function position(eventId) {
-    if (eventId == null) return null;
-    if (String(eventId) === openingId) return 0;
-    const index = issueEvents.findIndex(
-      ({ id }) => String(id) === String(eventId),
-    );
+  function position(id) {
+    if (id === openingId) return 0;
+    const index = issueEvents.findIndex((entry) => eventId(entry) === id);
     return index < 0 ? null : index + 1;
   }
-
-  function lastApplication(label) {
-    const index = issueEvents.findLastIndex(
-      (candidate, index) =>
-        candidate.event === "labeled" && historyLabels[index] === label,
-    );
-    return index < 0
-      ? null
-      : {
-          event: issueEvents[index],
-          position: index + 1,
-          at: issueEvents[index].created_at,
-        };
+  function follows(later, earlier) {
+    if (earlier == null) return true;
+    const before = position(earlier);
+    const after = position(later);
+    return before !== null && after !== null && before < after;
   }
-
-  // Whether a label change carries the issue's creation timestamp, so the
-  // label was applied with the issue at its creation.
-  function atCreation(time) {
-    return Boolean(time) && time === issue.created_at;
-  }
-
-  // Whether the run's sender is the issue's opener.
-  function sentByOpener() {
-    return (
-      Boolean(issue.user?.login) && event.actor?.login === issue.user.login
-    );
-  }
-
-  // Whether a label event is the opener's application of a readiness label
-  // in the issue's creation second.
-  function isCreationLabel(candidate) {
-    return (
-      candidate?.event === "labeled" &&
-      readyLabels.has(candidate.label?.name) &&
-      Boolean(issue.user?.login) &&
-      candidate.actor?.login === issue.user.login &&
-      atCreation(candidate.created_at)
-    );
-  }
-
-  // The events after a barrier. No barrier precedes every event, and a
-  // barrier the timeline cannot place has none after it: `null`.
-  function eventsAfter(barrierEventId) {
-    const barrier = barrierEventId == null ? 0 : position(barrierEventId);
-    return barrier === null ? null : issueEvents.slice(barrier);
-  }
-
-  // Where a carried label was applied, for ordering it against a review: its
-  // timeline position, with one applied at the issue's creation at zero.
-  function applicationPosition(label) {
-    const position = timelinePosition(label);
-    return position !== Infinity && atCreation(lastApplication(label)?.at)
-      ? 0
-      : position;
-  }
-
-  // Where a carried label's application stands in the timeline: its position,
-  // zero for an unrecorded label the issue was opened with, and after every
-  // recorded event for any other label whose latest recorded change is a
-  // removal or nothing.
-  function timelinePosition(label) {
-    if (!latestChangeIsApplication(label))
-      return openedWith(label) ? 0 : Infinity;
-    return lastApplication(label).position;
-  }
-
-  function openedWith(label) {
-    return (
-      event.kind === "opened" &&
-      (event.openingLabels ?? []).some(
-        (candidate) => labelName(candidate) === label,
-      )
-    );
-  }
-
-  function latestReadinessTransition() {
-    return issueEvents.findLast(isReadinessTransition) ?? null;
-  }
-
-  function latestObservedTransition() {
-    return issueEvents.findLast(isObservedTransition) ?? null;
-  }
-
-  // Whether the label's latest recorded change is its application.
-  function latestChangeIsApplication(label) {
-    const latestChange = issueEvents.findLast(
-      (candidate, index) =>
-        ["labeled", "unlabeled"].includes(candidate.event) &&
-        historyLabels[index] === label,
-    );
-    return latestChange?.event === "labeled";
-  }
-
   return {
-    latestReadinessTransition,
-    latestObservedTransition,
-
-    // Removing readiness is part of the validator's rejection cleanup, not
-    // another review attempt. Every other readiness transition replaces it.
-    // The creation review recorded which opener's label it rejected, so that
-    // label's creation event, first after no barrier, does not replace it.
-    rejectionUnchanged(observedEventId, rejectedCreationLabel) {
-      const observed = eventsAfter(observedEventId);
-      if (observed === null) return false;
-      const transitions = observed.filter(isReadinessTransition);
-      const first = transitions[0];
-      if (
-        observedEventId == null &&
-        isCreationLabel(first) &&
-        first.label?.name === rejectedCreationLabel
-      ) {
-        transitions.shift();
-      }
-      return transitions.every(isValidatorRemoval);
+    latestReadinessTransition: () => latest,
+    latestObservedTransition: () =>
+      transitions.findLast((candidate) =>
+        isObservedTransition(candidate, validatorLogin),
+      ) ?? null,
+    follows,
+    namesOpeningApplication(previous, application) {
+      return (
+        previous.id === openingId &&
+        application.id === eventId(transitions[0]) &&
+        application.actor === previous.actor &&
+        application.at === previous.at
+      );
     },
-
-    // Whether a review event follows an earlier barrier in the timeline. No
-    // barrier precedes every review. This issue's own opening is the only
-    // `opened:` barrier, and an event the timeline has not recorded follows
-    // no barrier.
-    follows(laterEventId, earlierEventId) {
-      if (earlierEventId == null) return true;
-      const earlier = position(earlierEventId);
-      const later = position(laterEventId);
-      return earlier !== null && later !== null && later > earlier;
+    firstRemovalAfter(id) {
+      return transitions.find(
+        (candidate) =>
+          candidate.event === "unlabeled" && follows(eventId(candidate), id),
+      );
     },
-
-    // Whether a recorded review is still the latest readiness transition, or
-    // the creation snapshot when the timeline has none.
-    isCurrentReview(reviewEventId, label) {
-      const latest = latestReadinessTransition();
-      if (latest)
-        return (
-          latest.event === "labeled" &&
-          latest.label?.name === label &&
-          String(latest.id) === reviewEventId
-        );
-      return reviewEventId === openingId;
+    application(id, reviewer) {
+      const candidate =
+        id === openingId
+          ? {
+              id,
+              event: "labeled",
+              actor: issue.user,
+              created_at: issue.created_at,
+            }
+          : transitions.find((entry) => eventId(entry) === id);
+      return candidate?.actor?.login === reviewer
+        ? readinessApplication(candidate)
+        : null;
     },
-
-    // The review supplied by the creation snapshot: a readiness transition
-    // that is both the first and the latest and applied the same label by the
-    // opener. With an opening payload that carries the label, the timeline may
-    // not have recorded that transition yet. Without one, the transition must
-    // be recorded in the issue's creation second.
     creationReview(label, opener, { openingPayload }) {
-      const latest = latestReadinessTransition();
-      const first = issueEvents.find(isReadinessTransition) ?? null;
       if (!latest && !openingPayload) return null;
-      if (latest && String(first?.id) !== String(latest.id)) return null;
       if (
         latest &&
-        (latest.event !== "labeled" ||
+        (transitions[0] !== latest ||
+          latest.event !== "labeled" ||
           latest.label?.name !== label ||
           latest.actor?.login !== opener?.login)
-      ) {
+      )
         return null;
-      }
       if (!openingPayload && latest.created_at !== issue.created_at)
         return null;
       return {
@@ -2617,56 +2725,21 @@ function issueTimeline({ event, issue, issueEvents, repositoryLabels }) {
         event: "labeled",
         label: { name: label },
         actor: opener,
-        opening: true,
+        created_at: latest?.created_at ?? issue.created_at,
       };
     },
-
-    // The validator's fallback only fills a missing state; it never
-    // supersedes readiness. A removal followed by an unrecorded application
-    // cannot establish the actor, so it still follows the ordering rule.
-    isValidatorFallback(label) {
+    recordsApplication(label, login, barrier) {
       return (
-        label === fallbackState &&
-        latestChangeIsApplication(label) &&
-        lastApplication(label)?.event.actor?.login === "github-actions[bot]"
+        latest?.event === "labeled" &&
+        latest.label?.name === label &&
+        latest.actor?.login === login &&
+        follows(eventId(latest), barrier)
       );
     },
-
-    // Whether the label's application follows the review, whatever its
-    // timestamp.
-    appliedAfter(label, reviewEventId) {
-      const reviewPosition = position(reviewEventId);
+    sentByOpener() {
       return (
-        reviewPosition !== null && applicationPosition(label) > reviewPosition
+        Boolean(issue.user?.login) && event.actor?.login === issue.user.login
       );
-    },
-
-    // Whether the label's latest application, by anyone, is the sender's,
-    // follows the barrier, and is the label's latest recorded change.
-    recordsApplication(label, login, barrierEventId) {
-      const application = lastApplication(label)?.event;
-      return (
-        application?.actor?.login === login &&
-        Boolean(eventsAfter(barrierEventId)?.includes(application)) &&
-        latestChangeIsApplication(label)
-      );
-    },
-
-    sentByOpener,
-
-    // The label applied latest, or every label tied for latest when the
-    // timeline has recorded none of their applications.
-    latestApplied(labels) {
-      let latest = [];
-      let latestPosition = -1;
-      for (const label of labels) {
-        const position = timelinePosition(label);
-        if (position > latestPosition) {
-          latest = [label];
-          latestPosition = position;
-        } else if (position === latestPosition) latest.push(label);
-      }
-      return latest;
     },
   };
 }
@@ -2674,70 +2747,217 @@ function issueTimeline({ event, issue, issueEvents, repositoryLabels }) {
 // Every evaluation writes its result, even when the decision is unchanged, so
 // a result older than the issue's latest activity shows the validator has not
 // run since.
-function feedbackChange(comments, body) {
-  const existing = findFeedback(comments);
+const sourceEvidenceMarker = "repo-canon:selected-source";
+
+// The v1 revision retains its original bytes. Authenticated edit evidence is
+// private validator metadata beside that protocol, not another consumer-facing
+// decision. Prepared feedback owns its approval; deleting it cannot authorize
+// the old readiness event. Body mode additionally retains feedback in its
+// existing durable ledger. No new storage or grant format is introduced here.
+function selectedSourceEvidence(snapshot, result) {
+  if (!result.contract || !snapshot.sourceEdits) return null;
+  const comment = result.contract.comment;
+  const key =
+    result.contract.type === "comment"
+      ? String(comment.node_id ?? comment.nodeId ?? comment.id)
+      : String(snapshot.bodyRevision.id);
+  const edit = snapshot.sourceEdits[key];
+  return edit
+    ? {
+        source: { type: result.contract.type, id: key },
+        edit,
+        at: snapshot.evaluatedAt ?? null,
+        comments: observationComments(
+          snapshot.comments,
+          snapshot.validatorLogin,
+        ).map((comment) =>
+          String(comment.node_id ?? comment.nodeId ?? comment.id),
+        ),
+      }
+    : null;
+}
+
+// The deletion of an Agent Brief newer than the selected Brief source, as its
+// recorded invalidation names it; a direct body owns its own selection. A deletion already recorded is a replay and
+// changes nothing, so it cannot end a grant made after it.
+function supersedingDeletion(snapshot, result, recorded) {
+  const deleted =
+    snapshot.event?.kind === "commentDeleted" ? snapshot.event.comment : null;
+  const selected = result.contract?.comment;
+  if (
+    directContractKinds.includes(result.kind) ||
+    !deleted?.body ||
+    !agentBriefHeading(deleted.body) ||
+    (selected && BigInt(deleted.id) <= BigInt(selected.id))
+  )
+    return null;
+  const id = `deleted-comment:${deleted.nodeId ?? deleted.id}`;
+  return recorded?.sourceInvalidation === id ? null : id;
+}
+
+function selectedSourceTransition(snapshot, result, previousFeedback) {
+  const recorded = previousState(previousFeedback?.body);
+  if (!recorded?.revision || !result.contract || !snapshot.sourceHistory)
+    return null;
+  const bodyMode = snapshot.contractSources?.mode === "body";
+  // A protected legacy comment can be retired by a newer Brief, but an
+  // ordinary intake body edit cannot displace it in body mode.
+  if (bodyMode && snapshot.selectedSource?.selection.state !== "eligible")
+    return null;
+  const current = selectedSourceEvidence(snapshot, result);
+  const previous = attestationPayload(
+    previousFeedback.body,
+    sourceEvidenceMarker,
+  );
+  const since =
+    previous?.at ??
+    recorded.evaluatedAt ??
+    previousFeedback.updated_at ??
+    previousFeedback.updatedAt;
+  // A direct body owns selection while its edit stays unchanged.
+  if (directContractKinds.includes(result.kind) || !since || !current)
+    return null;
+  const deletion = supersedingDeletion(snapshot, result, recorded);
+  if (deletion) return { id: deletion, editedAt: snapshot.evaluatedAt };
+  const selected = result.contract.comment;
+  const newer = observationComments(
+    snapshot.comments,
+    snapshot.validatorLogin,
+  ).filter((comment) => !selected || BigInt(comment.id) > BigInt(selected.id));
+  const sources = [
+    {
+      node: snapshot.bodyRevision.id,
+      selects: (body) =>
+        directContractKinds.includes(identifyContractContent(body)),
+    },
+    ...newer.map((comment) => ({
+      node: String(comment.node_id ?? comment.nodeId ?? comment.id),
+      selects: agentBriefHeading,
+      comment,
+    })),
+  ];
+  const observation =
+    recorded.format === verdictFormat ? recorded.observation : null;
+  let change = null;
+  for (const { node, selects, comment } of sources) {
+    if (bodyMode && !comment) continue;
+    const history = snapshot.sourceHistory[node]?.edits ?? [];
+    const knownEdit = comment
+      ? observation?.commentEdits.find(({ id }) => id === String(comment.id))
+          ?.edit
+      : observation?.bodyEdit;
+    const seen = history.findIndex(({ id }) => id === knownEdit?.id);
+    const edits = seen < 0 ? history : history.slice(0, seen);
+    const initial = comment?.created_at ?? comment?.createdAt;
+    // GitHub returns the result of each edit, but not a comment's original text.
+    if (initial >= since && edits.length && !previous?.comments?.includes(node))
+      change = firstSourceChange(change, {
+        id: `created:${node}`,
+        editedAt: initial,
+      });
+    for (const edit of edits.toReversed())
+      if (edit.editedAt >= since && (edit.deletedAt || selects(edit.diff)))
+        change = firstSourceChange(change, edit);
+  }
+  return change;
+}
+
+function feedbackChange(snapshot, body) {
+  const { comments, validatorLogin } = snapshot;
+  const existing = findFeedback(comments, validatorLogin);
+  const assessed = assessStructure(snapshot);
+  const evidence = selectedSourceEvidence(snapshot, assessed);
+  if (evidence)
+    body = body.replace(
+      "\n</details>",
+      `\n<!-- ${sourceEvidenceMarker} ${JSON.stringify(evidence)} -->\n\n</details>`,
+    );
+  const classification = classificationDiscrepancy(snapshot, assessed);
+  if (classification)
+    body = body.replace(
+      "\n</details>",
+      `\nClassification discrepancy: ${classification}\n\n</details>`,
+    );
   return { commentId: existing ? existing.id : null, body };
 }
 
-function findFeedback(comments) {
+// Classification is displayed independently of structure, source selection and
+// revision. A discrepancy never changes the decision or readiness association.
+function classificationDiscrepancy(snapshot, result) {
+  if (!result.usesWorkflowState) return null;
+  const body = result.contract?.body ?? snapshot.issue.body ?? "";
+  const heading =
+    result.kind === "triaged Agent Brief" ? agentBriefHeading(body) : null;
+  const expected = heading
+    ? normalize(
+        parseBriefFields(markdownSection(body, heading)).get("category") ?? "",
+      )
+    : result.kind === "bug report"
+      ? "bug"
+      : result.kind === "feature request"
+        ? "enhancement"
+        : null;
+  const carried = [...result.labels].filter((label) =>
+    label.startsWith("type:"),
+  );
+  if (categories.has(expected)) {
+    const wanted = categoryLabel(expected);
+    if (carried.length !== 1 || carried[0] !== wanted)
+      return `content classifies this request as \`${wanted}\`; observed ${carried.map((label) => `\`${label}\``).join(", ") || "no category labels"}. Classification does not affect contract validity or readiness.`;
+  } else if (
+    carried.length > 1 ||
+    (directContractKinds.includes(result.kind) && carried.length)
+  ) {
+    return `observed ${carried.map((label) => `\`${label}\``).join(", ")} beside ${result.kind}. Classification does not affect contract validity or readiness.`;
+  }
+  return null;
+}
+
+function findFeedback(comments, validatorLogin = actionsValidatorLogin) {
   return [...comments]
     .reverse()
     .find(
       (comment) =>
         comment.body?.includes(feedbackMarker) &&
-        (comment.user ?? comment.author)?.login === "github-actions[bot]",
+        matchesResultAccount(
+          (comment.user ?? comment.author)?.login,
+          validatorLogin,
+        ),
     );
 }
 
-// The published state line. Every result carries every field, in this order,
-// with `null` where the evaluation has no value.
-function resultLine({
-  status,
-  kind,
-  revision = null,
-  source = null,
-  label = null,
-  reviewer = null,
-  reviewEventId = null,
-  event,
-  evaluatedAt,
-  observedEventId,
-  sourceInvalidation,
-  publishedAt = null,
-  rejectionReason = null,
-  rejectedCreationLabel = null,
-  seamsExemption = null,
-  factoryReview = null,
-}) {
-  // A Seams exemption belongs to an Agent Brief and a review attestation to a
-  // direct contract, so a result never carries both.
-  const state = JSON.stringify({
-    format: seamsExemption
-      ? seamsResultFormat
-      : factoryReview
-        ? reviewResultFormat
-        : resultFormat,
-    ...(seamsExemption
-      ? { baseFormat: resultFormat, seamsExemption }
-      : factoryReview
-        ? { baseFormat: resultFormat, factoryReview }
-        : {}),
-    status,
-    kind,
-    revision,
-    source,
-    label,
-    reviewer,
-    reviewEventId,
-    event,
-    evaluatedAt,
-    observedEventId,
-    sourceInvalidation,
-    publishedAt,
-    rejectionReason,
-    rejectedCreationLabel: rejectionReason ? rejectedCreationLabel : null,
-  });
-  return `${feedbackMarker}\n${feedbackStatePrefix}${state} -->`;
+// The self-contained wire envelope is defined in issue-contract-v5.md.
+function resultLine(published, status) {
+  const state = {
+    format: verdictFormat,
+    contract: {
+      kind: published.kind,
+      revision: published.revision,
+      source: published.source,
+      status,
+      publishedAt: published.publishedAt,
+      rejectionReason: status === "invalid" ? published.rejectionReason : null,
+      rejectedCreationLabel: published.rejectedCreationLabel,
+    },
+    grant: published.grant,
+    selection: published.selection,
+    observation: published.observation,
+    observedStops: published.observedStops,
+    factoryTriage: published.factoryTriage,
+    factoryReview: published.factoryReview,
+    seamsExemption: published.seamsExemption,
+    evaluation: {
+      event: published.event,
+      evaluatedAt: published.evaluatedAt,
+      observedEventId: published.observedEventId,
+      sourceInvalidation: published.sourceInvalidation,
+    },
+  };
+  // JSON escapes keep angle brackets out of the HTML comment's contents.
+  const json = JSON.stringify(state)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e");
+  return `${feedbackMarker}\n${feedbackStatePrefix}${json} -->`;
 }
 
 // The comment rules' Limits: a lead line holds at most 100 characters.
@@ -2792,7 +3012,7 @@ function shortReason(reason, before) {
 // A retained Seams exemption keeps its Agent Brief's revision in the result.
 function invalidFeedback(errors, evaluation) {
   const { kind, revision } = evaluation;
-  return `${resultLine({ ...evaluation, status: "needs-attention" })}\n${feedbackNotice(
+  return `${resultLine({ ...evaluation, rejectionReason: errors.join("\n") }, "invalid")}\n${feedbackNotice(
     {
       lead: "👤 **Contract needs attention**",
       facts: [
@@ -2812,118 +3032,56 @@ function invalidFeedback(errors, evaluation) {
   )}`;
 }
 
-// The readiness labels the validator's previous readiness-removed notice
-// names, so a run that keeps its reason publishes the same notice. Earlier
-// notices name the removal by their heading, current ones by their lead line.
-function removedLabelsIn(feedback) {
-  const body = feedback?.body ?? "";
-  if (
-    !body.includes(`\n${readinessRemovedHeading}\n`) &&
-    !body.includes(`\n${readinessRemovedLead} · `)
-  )
-    return [];
-  const line = /^The validator removed (.+) from the /m.exec(body)?.[1] ?? "";
-  return [...line.matchAll(/`([^`]+)`/g)]
-    .map(([, label]) => label)
-    .filter((label) => readyLabels.has(label));
-}
-
-// A rejection or supersession that removed readiness leads with that removal
-// and names the removed labels: the decision's own writes, or on later runs
-// that keep the reason, the labels its previous notice named.
-function awaitingReviewFeedback(
-  published,
-  { reason = null, rejectedCreationLabel = null, removedLabels = [] } = {},
-) {
-  const state = resultLine({
-    ...published,
-    status: "awaiting-review",
-    rejectionReason: reason,
-    rejectedCreationLabel,
-  });
-  const review =
-    "A repository admin, maintainer, or explicitly authorized triage-role collaborator must review this exact revision, then apply `state:ready`. For an Agent Brief, wait for this revision notice before applying the label. Structural validation never grants readiness.";
-  const revision = revisionFact(published.revision);
-  if (reason && removedLabels.length > 0) {
-    const labels = removedLabels.map((label) => `\`${label}\``).join(" and ");
-    const lead = readinessRemovedLead;
-    return `${state}\n${feedbackNotice({
-      lead,
-      facts: [revision, shortReason(reason, `${lead} · ${revision}`)],
-      summary: `${removedLabels.map((label) => `<code>${label}</code>`).join(" and ")} removed; a fresh authorized review restores readiness`,
-      details: [
-        `Readiness was removed: ${reason}`,
-        `The validator removed ${labels} from the ${published.kind} at revision \`${published.revision}\`, which has the required structure.`,
-        `A fresh authorized review is required to restore readiness. ${review}`,
-        published.footprint,
-      ],
-    })}`;
-  }
-  const structure = `The ${published.kind} has the required structure at revision \`${published.revision}\`.`;
-  if (reason) {
-    const lead = "❌ **Readiness refused**";
-    return `${state}\n${feedbackNotice({
-      lead,
-      facts: [revision, shortReason(reason, `${lead} · ${revision}`)],
-      summary:
-        "Readiness refused; this revision needs a fresh authorized review",
-      details: [
-        `The last readiness attempt was rejected: ${reason}`,
-        structure,
-        `A fresh authorized review is required. ${review}`,
-        published.footprint,
-      ],
-    })}`;
-  }
-  return `${state}\n${feedbackNotice({
-    lead: "👤 **Awaiting review**",
-    facts: [revision, "an authorized reviewer applies `state:ready`"],
-    summary: "Structure complete; readiness needs an authorized review",
-    details: [
-      structure,
-      `A fresh authorized review is required. ${review}`,
-      published.footprint,
+function grantFeedback(published, contractStatus) {
+  const { grant, revision, kind, footprint, observedStops } = published;
+  const state = resultLine(published, contractStatus);
+  const lead = {
+    current: "✅ **Readiness recorded**",
+    stale: "❌ **Readiness stale**",
+    refused: "❌ **Readiness refused**",
+    withdrawn: "🔁 **Readiness withdrawn**",
+    absent: revision
+      ? "👤 **Awaiting review**"
+      : "⏭️ **Contract not required**",
+  }[grant.status];
+  const fact = revision && revisionFact(revision);
+  const grantInstruction =
+    "A repository admin, maintainer, or collaborator with the triage role reviews the exact published revision, removes `state:triage` and applies `state:ready`. If an earlier application is still present, remove `state:ready` before applying it again.";
+  const notice = feedbackNotice({
+    lead,
+    facts: [
+      fact,
+      grant.reason &&
+        shortReason(grant.reason, [lead, fact].filter(Boolean).join(" · ")),
     ],
-  })}`;
-}
-
-function approvedFeedback(
-  published,
-  { label, reviewer, reviewEventId, triageRun, reviewAttested },
-) {
-  const review = triageRun
-    ? `was accepted by the factory's triage run ${triageRun}, whose ${reviewAttested ? "review attestation" : "result"} @${reviewer} posted,`
-    : `was reviewed by @${reviewer}, whose repository role authorizes triage,`;
-  return `${resultLine({ ...published, status: "approved", label, reviewer, reviewEventId })}\n${feedbackNotice(
-    {
-      lead: "✅ **Readiness recorded**",
-      facts: [revisionFact(published.revision), `bound to \`${label}\``],
-      summary: `${triageRun ? "The factory's triage run" : `@${reviewer}`} reviewed this revision; editing it removes readiness`,
-      details: [
-        `The ${published.kind} at revision \`${published.revision}\` ${review} and is bound to \`${label}\`. Editing or replacing the contract or removing readiness invalidates this association.`,
-        published.footprint,
-      ],
-    },
-  )}`;
-}
-
-function noContractFeedback(evaluation, corrected) {
-  const notice = corrected
-    ? feedbackNotice({
-        lead: "✅ **Structure corrected**",
-        summary: "No implementation contract; readiness needs a fresh review",
-        details: [
-          `The ${evaluation.kind} now has the required structure. A fresh authorized review is still required before restoring readiness.`,
-        ],
-      })
-    : feedbackNotice({
-        lead: "⏭️ **Contract not required**",
-        summary: "No implementation contract, so no readiness",
-        details: [
-          `The ${evaluation.kind} has the required structure and carries no implementation contract, so it carries no readiness.`,
-        ],
-      });
-  return `${resultLine({ ...evaluation, status: "no-contract" })}\n${notice}`;
+    visible:
+      grant.status === "current" && observedStops.includes("state:triage")
+        ? "Remove `state:triage` when granting readiness."
+        : null,
+    summary: {
+      current: "Grant bound to the exact selected source",
+      absent: revision
+        ? "The published revision awaits authorized review"
+        : "The issue carries no implementation contract",
+      refused: "The readiness application needs a fresh authorized review",
+      stale: "The selected source changed after the grant",
+      withdrawn: "Removing the readiness label ended the grant",
+    }[grant.status],
+    details: [
+      grant.status === "current"
+        ? `@${grant.grantor} granted readiness for the ${kind} at revision \`${revision}\`. Live stops hold work while the grant stays current.`
+        : (grant.reason ??
+          (!revision
+            ? `The ${kind} carries no implementation contract.`
+            : null)),
+      revision &&
+        grant.status !== "current" &&
+        `Selected revision: \`${revision}\`.`,
+      revision && grant.status !== "current" && grantInstruction,
+      footprint,
+    ],
+  });
+  return `${state}\n${notice}`;
 }
 
 // While a human readiness trigger is unrecorded, the adapter re-reads the
@@ -2934,35 +3092,124 @@ function noContractFeedback(evaluation, corrected) {
 const triggerWaitInterval = 2000;
 const triggerWaitBound = 30000;
 
-// Seam (deferred): Scriptorium configuration reads; consumers: 6; extraction proposed in https://github.com/lutzseverino/repo-canon/issues/967.
-// The factory's triage result as the repository's factory configuration names
-// it under `triageResult`: the `marker` of the line naming the run and the
-// `author` account that posts the result. `null` when the repository has no
-// factory configuration or names no triage result, so only people grant
-// readiness.
-/** @param {string | URL} [path] */
-export function factoryTriageResult(
-  path = new URL("../../.scriptorium/config.json", import.meta.url),
-) {
-  let source;
+// The trigger runs this checkout from the trusted default branch. Resolve
+// relative to the installed validator, independently of the caller's cwd.
+export function readFactoryAccount() {
+  const path = new URL(
+    `../../${issueContractAccountSelection}`,
+    import.meta.url,
+  );
   try {
-    source = readFileSync(path, "utf8");
+    const { triageResult, resultAccount } = readIssueContractAccounts(
+      readFileSync(path, "utf8"),
+      "github",
+    );
+    if (resultAccount.error) console.warn(resultAccount.error);
+    return triageResult;
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
-  const { triageResult } = JSON.parse(source) ?? {};
-  if (triageResult === undefined) return null;
-  const { marker, author } = triageResult ?? {};
+}
+
+// Read the block map emitted by Repo Standards. An unsupported declaration
+// must not fall through to a legacy account or look like an empty inventory.
+function selectionAccounts(source) {
+  if (source === null) return null;
+  const invalid = () =>
+    new Error(`Invalid accounts map in ${issueContractAccountSelection}.`);
+  const lines = source
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(?:#.*)?$/.test(line));
+  if (lines.some((line) => !/^ |^[\w"'-]+ *:(?: |$)/.test(line)))
+    throw invalid();
+  const accountsKey = /^(?:accounts|"accounts"|'accounts')\s*:/;
+  const starts = lines.flatMap((line, index) =>
+    accountsKey.test(line.trimStart()) ? [index] : [],
+  );
+  if (!starts.length) return null;
+  const [start] = starts;
+  // An indented accounts key is a misplaced declaration, never an absent one.
   if (
-    ![marker, author].every(
-      (value) => typeof value === "string" && value && value.trim() === value,
-    )
+    starts.length !== 1 ||
+    !accountsKey.test(lines[start]) ||
+    !/^[^:]+: *(?:#.*)?$/.test(lines[start])
   )
-    throw new Error(
-      `The factory configuration's triageResult needs a non-empty trimmed marker and author.`,
-    );
-  return { marker, author };
+    throw invalid();
+  const accounts = new Map();
+  const accountEntry =
+    /^ {2}(['"]?)([a-z0-9]+(?:-[a-z0-9]+)*)\1: +(['"]?)([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?(?:\[bot\])?)\3(?: +#.*| *)$/;
+  // Within the login alphabet, these YAML 1.2 core scalars need quotes
+  // to represent strings. The CLI quotes them when writing the selection.
+  const plainNonString =
+    /^(?:null|Null|NULL|true|True|TRUE|false|False|FALSE|\d+(?:[eE]-?\d+)?|0o[0-7]+|0x[0-9a-fA-F]+)$/;
+  for (const line of lines.slice(start + 1)) {
+    if (!/^\s/.test(line)) break;
+    const entry = accountEntry.exec(line);
+    if (!entry) throw invalid();
+    const [, roleQuote, role, loginQuote, login] = entry;
+    if (
+      accounts.has(role) ||
+      (!roleQuote && plainNonString.test(role)) ||
+      (!loginQuote && plainNonString.test(login))
+    )
+      throw invalid();
+    accounts.set(role, login);
+  }
+  if (!accounts.size) throw invalid();
+  return accounts;
+}
+
+// Repo Standards owns the selection's format. Canon assigns meaning to the
+// factory and runner roles. The acting login still identifies the validator
+// when it publishes its own results.
+export function readIssueContractAccounts(
+  selection,
+  location,
+  readError = null,
+) {
+  let accounts;
+  let error = readError;
+  try {
+    accounts = selectionAccounts(selection);
+  } catch (cause) {
+    error = cause.message;
+  }
+  const factoryAuthor = accounts?.get("factory");
+  const runner = location === "runner" ? accounts?.get("runner") : undefined;
+  const resultAccount = {
+    login: location === "runner" ? (runner ?? null) : actionsValidatorLogin,
+    configured: Boolean(runner),
+    error:
+      error ??
+      (location === "runner" && !runner
+        ? `Declare accounts.runner in ${issueContractAccountSelection} at the runner check location.`
+        : null),
+  };
+  return {
+    resultAccount,
+    triageResult: factoryAuthor ? { author: factoryAuthor } : null,
+    factoryAuthor,
+    factoryError: error,
+    validatorLogin: resultAccount.login,
+    grantInspectionError: location === "runner" ? resultAccount.error : null,
+  };
+}
+
+export function pinnedIssueContractAccounts(
+  { files, evidence },
+  { allowLegacyGithub = false } = {},
+) {
+  // Legacy hosted repositories can have no location declaration.
+  const location =
+    allowLegacyGithub && files.requiredChecks === null
+      ? "github"
+      : checkLocation(parseRequiredChecks(files.requiredChecks));
+  const accounts = readIssueContractAccounts(files.selection, location);
+  if (!accounts.resultAccount.login)
+    throw new Error(`${evidence}: ${accounts.resultAccount.error}`);
+  return { ...accounts, location };
 }
 
 // A tracker label change as the decision's timeline reads it.
@@ -2979,8 +3226,32 @@ function timelineEvent(change) {
 // The ID of the latest readiness change among the tracker's label changes that
 // a result records as observed, `null` for none. The `triage` readiness
 // command waits for a result that observed it.
-export function observedChangeId(changes) {
-  return eventId(changes.map(timelineEvent).findLast(isObservedTransition));
+export function observedChangeId(
+  changes,
+  validatorLogin = actionsValidatorLogin,
+) {
+  return eventId(
+    changes
+      .map(timelineEvent)
+      .findLast((candidate) => isObservedTransition(candidate, validatorLogin)),
+  );
+}
+
+// Match the application's platform facts, including the authenticated opening
+// representation until GitHub exposes its first label transition.
+export function latestReadinessApplication(issue, changes) {
+  const latest = changes.map(timelineEvent).findLast(isReadinessTransition);
+  return readinessApplication(
+    latest ?? {
+      id: openingReviewId({
+        node_id: issue.nodeId,
+        created_at: issue.createdAt,
+      }),
+      event: "labeled",
+      actor: issue.author,
+      created_at: issue.createdAt,
+    },
+  );
 }
 
 export async function runIssueContractValidation(
@@ -2989,10 +3260,11 @@ export async function runIssueContractValidation(
   resolveIssue,
   pause = wait,
   now = Date.now,
-  triageResult = factoryTriageResult(),
+  triageResult = readFactoryAccount(),
   sourceConfiguration = contractSourceConfiguration(),
   resolveBoundary = resolveSeamsBoundary,
-  resolveTracker = null,
+  sourceConnectionFor = specificationSourceConnections(connection),
+  validatorLogin = actionsValidatorLogin,
 ) {
   const tracker = connection.issueTracker;
   if (!event) {
@@ -3003,6 +3275,133 @@ export async function runIssueContractValidation(
   }
   const issueNumber = event.issue;
   const current = await tracker.issue(issueNumber);
+  if (current.state === "closed") {
+    console.log(decideIssueContract({ issue: current }).message);
+    return;
+  }
+  const { decision, facts, snapshot } = await readIssueContractDecision(
+    event,
+    connection,
+    current,
+    {
+      resolveIssue,
+      pause,
+      now,
+      triageResult,
+      sourceConfiguration,
+      resolveBoundary,
+      sourceConnectionFor,
+      validatorLogin,
+      persist: true,
+    },
+  );
+  if (facts?.mode === "body" && decision.sourceRecord)
+    await saveContractSourceRecord(
+      connection,
+      issueNumber,
+      facts,
+      decision.sourceRecord,
+    );
+  let writtenFeedback;
+  if (decision.feedback?.commentId == null && decision.feedback)
+    writtenFeedback = await tracker.createComment(
+      issueNumber,
+      decision.feedback.body,
+    );
+  else if (decision.feedback)
+    writtenFeedback = await tracker.updateComment(
+      decision.feedback.commentId,
+      decision.feedback.body,
+    );
+  if (facts?.mode === "body" && decision.feedback && facts.record) {
+    const notice = {
+      id: writtenFeedback?.id ?? decision.feedback.commentId,
+      body: decision.feedback.body,
+      user: { login: validatorLogin },
+      updated_at: writtenFeedback?.updatedAt ?? snapshot.evaluatedAt,
+    };
+    const record = { ...facts.record, notice };
+    if (
+      feedbackState(decision.feedback.body)?.factoryTriage &&
+      record.publication &&
+      !record.publication.noticedAt
+    )
+      record.publication = {
+        ...record.publication,
+        noticedAt: notice.updated_at,
+      };
+    await saveContractSourceRecord(connection, issueNumber, facts, record);
+  }
+  (decision.exitCode === 0 ? console.log : console.error)(decision.message);
+  return decision.exitCode;
+}
+
+// Adoption forecasts the installed validator's decision with the same live facts.
+// The forecast confers no readiness and makes no ledger or feedback writes.
+export async function inspectIssueContractGrant(
+  connection,
+  issue,
+  {
+    sourceConfiguration,
+    triageResult,
+    validatorLogin,
+    sourceConnectionFor,
+    deadline,
+  },
+) {
+  const { decision, snapshot } = await readIssueContractDecision(
+    {
+      kind: "edited",
+      issue: issue.number,
+      repository: connection.repository.path,
+    },
+    connection,
+    issue,
+    {
+      resolveIssue: ({ repository, number }) =>
+        sourceConnectionFor(repository).issueTracker.issue(number),
+      pause: (milliseconds) =>
+        wait(milliseconds, undefined, { signal: deadline }),
+      now: Date.now,
+      sourceConfiguration,
+      triageResult,
+      validatorLogin,
+      sourceConnectionFor,
+      resolveBoundary: resolveSeamsBoundary,
+      persist: false,
+    },
+  );
+  if (!decision.feedback) throw new Error(decision.message);
+  const grant = feedbackState(decision.feedback.body)?.grant;
+  if (!grant)
+    throw new Error("The validator did not produce a readiness verdict.");
+  if (grant.status !== "current") {
+    const refusal = Object.values(snapshot.permissions).find(
+      (role) => role.error,
+    );
+    if (refusal) throw new Error(refusal.error);
+  }
+  return grant;
+}
+
+async function readIssueContractDecision(
+  event,
+  connection,
+  current,
+  {
+    resolveIssue,
+    pause,
+    now,
+    triageResult,
+    sourceConfiguration,
+    resolveBoundary,
+    sourceConnectionFor,
+    validatorLogin,
+    persist,
+  },
+) {
+  const tracker = connection.issueTracker;
+  const issueNumber = event.issue;
   const legacyIssue = (issue) => ({
     ...issue,
     node_id: issue.nodeId,
@@ -3011,18 +3410,12 @@ export async function runIssueContractValidation(
     html_url: issue.url,
   });
   const issue = legacyIssue(current);
-  if (issue.state === "closed") {
-    const decision = decideIssueContract({ issue });
-    for (const label of decision.removeLabels)
-      await tracker.removeLabel(issueNumber, label);
-    console.log(decision.message);
-    return;
-  }
   if (!tracker.capabilities.bodyEditTime)
     throw new Error(
       "Issue body edit time is unavailable; cannot validate readiness.",
     );
   const snapshot = {
+    validatorLogin,
     repository: event.repository,
     event,
     issue,
@@ -3042,7 +3435,6 @@ export async function runIssueContractValidation(
       lastEditedAt: current.bodyEditTime,
     },
     issueEvents: null,
-    repositoryLabels: null,
     permissions: {},
     triageResult,
   };
@@ -3054,95 +3446,135 @@ export async function runIssueContractValidation(
   const legacy = facts.receipt?.issues?.find(
     (entry) => entry.issue === snapshot.issue.node_id,
   )?.legacy;
-  const initialStructure = assessStructure(snapshot);
-  // These source histories may be held until category/source repair, even
-  // when the first structural probe cannot select their Agent Brief yet.
-  if (
-    initialStructure.usesWorkflowState &&
-    (((agentBriefHeading(issue.body ?? "") ||
-      latestAgentBrief(snapshot.comments)) &&
-      issue.labels.some((label) => categoryLabels.has(labelName(label)))) ||
-      initialStructure.kind === "triaged Agent Brief" ||
-      facts.record?.migrated ||
-      facts.record?.retired ||
-      legacy ||
-      [
-        findFeedback(snapshot.comments),
-        facts.record?.notice,
-        legacy?.notice,
-      ].some(
-        (notice) => feedbackState(notice?.body)?.format === seamsResultFormat,
-      ))
-  ) {
-    try {
-      snapshot.seamsBoundary = await resolveBoundary(connection);
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
-    }
-  }
-  if (facts.mode === "body") {
-    snapshot.contractSources = facts;
-    snapshot.sourceEdits = await sourceEditIdentities(connection, [
-      current.nodeId,
-      ...observationComments(snapshot.comments).map(
-        (comment) => comment.node_id,
-      ),
-    ]);
-    snapshot.bodyRevision.editId = snapshot.sourceEdits[current.nodeId].id;
-    const inventoried = facts.receipt?.issues?.some(
-      (entry) => entry.issue === current.nodeId,
-    );
-    if (!facts.record && !inventoried) {
-      if (!agentBriefHeading(issue.body ?? ""))
-        await captureContractIntake(
-          connection,
-          issueNumber,
-          triageResult,
-          facts,
-          current,
-          snapshot.sourceEdits,
-        );
-      else if (
-        !issue.labels.some((label) => categoryLabels.has(labelName(label)))
-      )
-        // A native contract may mention Agent Brief as context. Preserve its
-        // native shape without certifying that text as original triage intake.
-        await saveContractSourceRecord(connection, issueNumber, facts, {
+  const canInitializeRecord =
+    facts.mode === "body" &&
+    !facts.record &&
+    !facts.receipt?.issues?.some((entry) => entry.issue === current.nodeId);
+  const captureIntake =
+    canInitializeRecord && !agentBriefHeading(issue.body ?? "");
+  const initialRecord =
+    canInitializeRecord &&
+    (captureIntake ||
+      directContractKinds.includes(identifyContractContent(issue.body)))
+      ? {
           issue: current.nodeId,
           cutoff: facts.cutoff,
           migrated: false,
           retired: false,
           intake: null,
-        });
+        }
+      : null;
+  // Preflight with the decision's source selection, including the record that
+  // first-time intake and native contracts can initialize. Edit identities are
+  // not read yet: a selection that needs them holds, and a held selection is
+  // assessed as an Agent Brief, so the boundary is still resolved.
+  const initialStructure = assessStructure({
+    ...snapshot,
+    contractSources: initialRecord
+      ? { ...facts, record: initialRecord }
+      : facts,
+  });
+  // Protected cutoff histories can retain Seams proof even when the first
+  // structural probe cannot select their Agent Brief.
+  if (
+    initialStructure.usesWorkflowState &&
+    (initialStructure.kind === "triaged Agent Brief" ||
+      (initialStructure.kind === "triaged wontfix request" &&
+        latestAgentBrief(snapshot.comments)) ||
+      facts.record?.migrated ||
+      facts.record?.retired ||
+      legacy ||
+      [
+        findFeedback(snapshot.comments, snapshot.validatorLogin),
+        facts.record?.notice,
+        legacy?.notice,
+      ].some((notice) => Boolean(feedbackState(notice?.body)?.seamsExemption)))
+  ) {
+    try {
+      snapshot.seamsBoundary = await resolveBoundary(connection);
+    } catch (error) {
+      return {
+        decision: issueDecision({
+          exitCode: 1,
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      };
+    }
+  }
+  const discussion = observationComments(
+    snapshot.comments,
+    snapshot.validatorLogin,
+  );
+  const sourceIds = [
+    current.nodeId,
+    ...discussion.map((comment) => comment.node_id),
+  ];
+  snapshot.sourceEdits = await sourceEditIdentities(connection, sourceIds);
+  snapshot.bodyRevision.editId = snapshot.sourceEdits[current.nodeId].id;
+  if (facts.mode === "body") {
+    snapshot.contractSources = facts;
+    if (captureIntake) {
+      await captureContractIntake(
+        connection,
+        issueNumber,
+        triageResult,
+        facts,
+        current,
+        snapshot.sourceEdits,
+        null,
+        { persist },
+      );
+    } else if (initialRecord) {
+      // A native contract may mention Agent Brief as context. Preserve its
+      // native shape without certifying that text as original triage intake.
+      await saveContractSourceRecord(
+        connection,
+        issueNumber,
+        facts,
+        initialRecord,
+        persist,
+      );
     }
     const selected = selectedSource(snapshot);
+    if (!persist && selected.missingEvidence)
+      throw new Error(selected.missingEvidence);
     await saveContractSourceRecord(
       connection,
       issueNumber,
       facts,
       selected.record,
+      persist,
     );
   }
-  // Body mode reads every comment's edit identity above. Otherwise only the
-  // factory's latest review attestation needs one, to show it unedited.
-  const attestation =
-    facts.mode !== "body" && triageResult
-      ? reviewAttestations(snapshot.comments).findLast((comment) =>
-          isFactoryTriageAuthor(comment.user?.login, triageResult),
-        )
-      : null;
-  if (attestation)
-    snapshot.sourceEdits = await sourceEditIdentities(connection, [
-      attestation.node_id,
+  if (initialStructure.usesWorkflowState) {
+    // The edit history records intervening source changes even after restoration.
+    snapshot.sourceHistory = await sourceContentHistories(
+      connection,
+      sourceIds,
+    );
+    const content = new Map([
+      [current.nodeId, issue.body ?? ""],
+      ...discussion.map((comment) => [comment.node_id, comment.body ?? ""]),
     ]);
+    for (const id of sourceIds.filter(Boolean)) {
+      const identity = snapshot.sourceEdits[id];
+      const history = snapshot.sourceHistory[id].edits;
+      if (
+        identity.editedAt === null
+          ? history.length !== 0
+          : history[0]?.id !== identity.id ||
+            history[0]?.deletedAt !== null ||
+            history[0]?.diff !== content.get(id)
+      )
+        throw new Error(
+          "Authenticated source history changed during the read or does not contain full resulting Markdown; re-read before validating readiness.",
+        );
+    }
+  }
   const readTimeline = async () =>
     (await tracker.labelChanges(issueNumber)).map(timelineEvent);
   let needs = snapshotNeeds(snapshot);
   if (needs.timeline) {
-    snapshot.repositoryLabels = (await tracker.labels()).map(
-      ({ name }) => name,
-    );
     snapshot.issueEvents = await readTimeline();
     needs = snapshotNeeds(snapshot);
   }
@@ -3164,7 +3596,7 @@ export async function runIssueContractValidation(
         };
       } catch (error) {
         // Authority can be unavailable after the contract and timeline were
-        // read. Let the decision reject readiness and apply its cleanup.
+        // read. The decision can report a refused application.
         snapshot.permissions[login] =
           error instanceof PlatformError && error.reason === "notFound"
             ? { role: null }
@@ -3184,84 +3616,28 @@ export async function runIssueContractValidation(
       );
       snapshot.tickets.push({ ...reference, body });
     }
-    if (readinessLabels(structure.labels).length) {
-      resolveTracker ??= (path) => {
-        if (path.toLowerCase() === repository.toLowerCase()) return tracker;
-        throw new Error(`No issue access to ${path} is configured.`);
-      };
-      try {
-        snapshot.supersession = {
-          unfated: await supersededWithoutFate({
-            specification: { repository, number: issueNumber },
-            footprint: contractFootprint(issue.body, repository),
-            tickets: snapshot.tickets,
-            trackerFor: resolveTracker,
-          }),
-        };
-      } catch (error) {
-        snapshot.supersession = {
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-    }
+    if (readinessLabels(structure.labels).length)
+      snapshot.supersession = await readSpecificationFates({
+        specification: { repository, number: issueNumber },
+        footprint: contractFootprint(issue.body, repository),
+        sourceConnectionFor,
+      });
   }
   // The evaluation's second makes each result's bytes differ from the last,
   // so every write updates the comment.
   snapshot.evaluatedAt = new Date(Math.floor(now() / 1000) * 1000)
     .toISOString()
     .replace(".000Z", "Z");
-  const decision = decideIssueContract(snapshot);
-  if (facts.mode === "body" && decision.sourceRecord)
-    await saveContractSourceRecord(
-      connection,
-      issueNumber,
-      facts,
-      decision.sourceRecord,
-    );
-  for (const label of decision.removeLabels)
-    await tracker.removeLabel(issueNumber, label);
-  if (decision.addLabels.length)
-    await tracker.addLabels(issueNumber, decision.addLabels);
-  let writtenFeedback;
-  if (decision.feedback?.commentId == null && decision.feedback)
-    writtenFeedback = await tracker.createComment(
-      issueNumber,
-      decision.feedback.body,
-    );
-  else if (decision.feedback)
-    writtenFeedback = await tracker.updateComment(
-      decision.feedback.commentId,
-      decision.feedback.body,
-    );
-  if (facts.mode === "body" && decision.feedback && facts.record) {
-    const notice = {
-      id: writtenFeedback?.id ?? decision.feedback.commentId,
-      body: decision.feedback.body,
-      user: { login: "github-actions[bot]" },
-      updated_at: writtenFeedback?.updatedAt ?? snapshot.evaluatedAt,
-    };
-    const record = {
-      ...facts.record,
-      notice,
-    };
-    if (
-      feedbackState(decision.feedback.body)?.factoryTriage &&
-      record.publication &&
-      !record.publication.noticedAt
-    )
-      record.publication = {
-        ...record.publication,
-        noticedAt: notice.updated_at,
-      };
-    await saveContractSourceRecord(connection, issueNumber, facts, record);
-  }
-  (decision.exitCode === 0 ? console.log : console.error)(decision.message);
-  return decision.exitCode;
+  return { decision: decideIssueContract(snapshot), facts, snapshot };
 }
 
 // Repository-facing cutoff input. Uses the same selector, revision and result
 // reader as live validation; inventory inclusion never implies approval.
 export async function contractCutoffInventory(connection) {
+  const { resultAccount } = pinnedIssueContractAccounts(
+    await pinnedFiles(connection, issueContractAccountFiles),
+    { allowLegacyGithub: true },
+  );
   const listed = await connection.issueTracker.issues({ state: "open" });
   const issues = [];
   for (const item of listed) {
@@ -3281,8 +3657,9 @@ export async function contractCutoffInventory(connection) {
       issue.nodeId,
       brief?.node_id,
     ]);
-    const labels = issue.labels.map(labelName);
-    const eligible = brief && labels.some((label) => categoryLabels.has(label));
+    const eligible =
+      brief &&
+      !directContractKinds.includes(identifyContractContent(issue.body));
     const original = intakeOriginal(issue.body ?? "");
     const intake =
       original === null
@@ -3303,7 +3680,7 @@ export async function contractCutoffInventory(connection) {
           },
         )
       : null;
-    const feedback = findFeedback(comments);
+    const feedback = findFeedback(comments, resultAccount.login);
     issues.push({
       number: issue.number,
       issue: issue.nodeId,
@@ -3315,25 +3692,30 @@ export async function contractCutoffInventory(connection) {
     });
   }
   issues.sort((a, b) => a.number - b.number);
-  return { complete: true, issues };
+  return { complete: true, issues, resultAccount };
 }
 
-function observationComments(comments) {
+function observationComments(comments, validatorLogin = actionsValidatorLogin) {
   return comments.filter(
     (comment) =>
       !(
-        (comment.user ?? comment.author)?.login === "github-actions[bot]" &&
-        comment.body?.includes(feedbackMarker)
+        matchesResultAccount(
+          (comment.user ?? comment.author)?.login,
+          validatorLogin,
+        ) && comment.body?.includes(feedbackMarker)
       ),
   );
 }
 
 // V2 freshness is a digest of platform facts, without parsing a contract. Every
 // discussion edit/deletion participates, including report-like evidence.
-export function issueContractObservation(snapshot) {
+function observationFacts(snapshot) {
   const issue = snapshot.issue;
   const node = issue.node_id ?? issue.nodeId;
-  const comments = observationComments(snapshot.comments)
+  const comments = observationComments(
+    snapshot.comments,
+    snapshot.validatorLogin,
+  )
     .map((comment) => ({
       id: String(comment.id),
       body: comment.body,
@@ -3344,18 +3726,29 @@ export function issueContractObservation(snapshot) {
     .sort((a, b) =>
       BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0,
     );
-  return digest(
-    JSON.stringify({
-      issue: node,
-      body: issue.body,
-      bodyEdit: snapshot.sourceEdits?.[node] ?? null,
-      labels: issue.labels.map(labelName).sort(),
-      comments,
-      observedEventId: snapshot.issueEvents
-        ? eventId(issueTimeline(snapshot).latestObservedTransition())
-        : observedChangeId(snapshot.events ?? []),
-    }),
-  );
+  return {
+    issue: node,
+    body: issue.body,
+    bodyEdit: snapshot.sourceEdits?.[node] ?? null,
+    labels: issue.labels.map(labelName).sort(),
+    comments,
+    observedEventId: snapshot.issueEvents
+      ? eventId(issueTimeline(snapshot).latestObservedTransition())
+      : observedChangeId(snapshot.events ?? [], snapshot.validatorLogin),
+  };
+}
+
+export function issueContractObservation(snapshot) {
+  return digest(JSON.stringify(observationFacts(snapshot)));
+}
+
+function verdictObservation(snapshot) {
+  const facts = observationFacts(snapshot);
+  return {
+    digest: digest(JSON.stringify(facts)),
+    bodyEdit: facts.bodyEdit,
+    commentEdits: facts.comments.map(({ id, edit }) => ({ id, edit })),
+  };
 }
 
 export async function readIssueContractObservation(
@@ -3363,12 +3756,38 @@ export async function readIssueContractObservation(
   issue,
   comments,
   events,
+  validatorLogin = actionsValidatorLogin,
+) {
+  const observation = await readIssueContractVerdictObservation(
+    connection,
+    issue,
+    comments,
+    events,
+    validatorLogin,
+  );
+  return observation.digest;
+}
+
+export async function readIssueContractVerdictObservation(
+  connection,
+  issue,
+  comments,
+  events,
+  validatorLogin = actionsValidatorLogin,
 ) {
   const sourceEdits = await sourceEditIdentities(connection, [
     issue.nodeId,
-    ...observationComments(comments).map((comment) => comment.nodeId),
+    ...observationComments(comments, validatorLogin).map(
+      (comment) => comment.nodeId,
+    ),
   ]);
-  return issueContractObservation({ issue, comments, events, sourceEdits });
+  return verdictObservation({
+    issue,
+    comments,
+    events,
+    sourceEdits,
+    validatorLogin,
+  });
 }
 
 function validResultCore(state) {
