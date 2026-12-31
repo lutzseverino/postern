@@ -1,7 +1,5 @@
 # Changelog
 
-## Unreleased
-
 - The GitHub adapter retries a read that fails `unavailable`: a rejected
   `fetch`, a timeout, or a 5xx, 408, 421 or 425 status. It retries at most
   twice, waiting 1 s and then 2 s, only while the wait ends within

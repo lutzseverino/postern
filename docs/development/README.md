@@ -81,4 +81,4 @@ The pull-request sandbox-image workflow also builds changed images.
 ## Index
 
 - [Source layout](source-layout.md): Where the shared layer, the ports, each adapter and the contract suite live.
-- [Release procedure](release.md): Publishing a version to npm with provenance, including the first publication, and recovering a failed publication.
+- [Release procedure](release.md): What a Postern tag publishes and how to verify it.
