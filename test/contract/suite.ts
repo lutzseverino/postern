@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { PlatformError, capabilityFlags } from "../../src/index.ts";
 import type {
   Account,
-  ConnectionWithLinkAdditions,
+  ConnectionWithDrafts,
   IssueEventKind,
   PlatformErrorReason,
 } from "../../src/index.ts";
@@ -67,6 +67,7 @@ export function runAdapterContract(
     login: account.login,
     bot: issueFlags.botMarking === true ? account.bot : null,
   });
+  const drafts = probe.pullRequests.capabilities.drafts === true;
   const offers = (flag: boolean, name: string) =>
     flag ? {} : { skip: `${harness.name} does not offer ${name}` };
   const lacks = (flag: boolean, name: string) =>
@@ -1199,6 +1200,111 @@ export function runAdapterContract(
         );
         assert.equal(platform.mergeOf(number), null);
       });
+
+      it(
+        "reports whether each pull request is a draft from every read",
+        offers(drafts, "drafts"),
+        async () => {
+          const platform = harness.start();
+          const issue = platform.addIssue();
+          const seed = {
+            headBranch: "feature",
+            headCommit: head,
+            closes: [issue],
+          };
+          const draft = platform.addPullRequest({ ...seed, draft: true });
+          const ready = platform.addPullRequest(seed);
+          const pulls = platform.connect().pullRequests;
+          const expected = [
+            [draft, true],
+            [ready, false],
+          ];
+          assert.equal((await pulls.pullRequest(draft)).draft, true);
+          assert.equal((await pulls.pullRequest(ready)).draft, false);
+          assert.deepEqual(
+            (await pulls.byHeadBranch("feature")).map((pull) => [
+              pull.number,
+              pull.draft,
+            ]),
+            expected,
+          );
+          if (pulls.capabilities.closingReferences) {
+            assert.deepEqual(
+              (await pulls.closing(issue)).map((pull) => [
+                pull.number,
+                pull.draft,
+              ]),
+              expected,
+            );
+          }
+        },
+      );
+
+      it(
+        "converts a pull request to a draft and marks it ready, also when it already is",
+        offers(drafts, "drafts"),
+        async () => {
+          const platform = harness.start();
+          const seed = { headBranch: "feature", headCommit: head };
+          const number = platform.addPullRequest(seed);
+          const other = platform.addPullRequest(seed);
+          const pulls = platform.connect().pullRequests;
+          for (const _ of ["change", "repeat"]) {
+            assert.equal(await pulls.convertToDraft(number), undefined);
+            assert.equal(platform.pullRequestDraft(number), true);
+          }
+          assert.equal((await pulls.pullRequest(number)).draft, true);
+          assert.equal(platform.pullRequestDraft(other), false);
+          for (const _ of ["change", "repeat"]) {
+            assert.equal(await pulls.markReady(number), undefined);
+            assert.equal(platform.pullRequestDraft(number), false);
+          }
+          assert.equal((await pulls.pullRequest(number)).draft, false);
+        },
+      );
+
+      it(
+        "fails with notFound to change the draft state of an absent pull request or an issue",
+        offers(drafts, "drafts"),
+        async () => {
+          const platform = harness.start();
+          const issue = platform.addIssue();
+          const pulls = platform.connect().pullRequests;
+          for (const number of [issue, 999]) {
+            await assert.rejects(
+              pulls.convertToDraft(number),
+              isReason("notFound"),
+            );
+            await assert.rejects(pulls.markReady(number), isReason("notFound"));
+          }
+        },
+      );
+
+      it(
+        "reports a null draft state and refuses to change it when drafts are not offered",
+        lacks(drafts, "drafts"),
+        async () => {
+          const platform = harness.start();
+          const number = platform.addPullRequest({
+            headBranch: "feature",
+            headCommit: head,
+          });
+          const pulls = platform.connect().pullRequests;
+          assert.equal((await pulls.pullRequest(number)).draft, null);
+          assert.deepEqual(
+            (await pulls.byHeadBranch("feature")).map((pull) => pull.draft),
+            [null],
+          );
+          await assert.rejects(
+            pulls.convertToDraft(number),
+            isReason("unsupported"),
+          );
+          await assert.rejects(
+            pulls.markReady(number),
+            isReason("unsupported"),
+          );
+        },
+      );
     });
 
     group("release source", () => {
@@ -1530,7 +1636,7 @@ export function runAdapterContract(
       ] as const;
       const operations: [
         string,
-        (connection: ConnectionWithLinkAdditions) => Promise<unknown>,
+        (connection: ConnectionWithDrafts) => Promise<unknown>,
       ][] = [
         ["an issue read", (connection) => connection.issueTracker.issue(1)],
         [
@@ -1560,6 +1666,18 @@ export function runAdapterContract(
           "sub-issue link-addition history",
           (connection) => connection.issueTracker.subIssueLinkAdditions(1),
         ]);
+      }
+      if (drafts) {
+        operations.push(
+          [
+            "a conversion to draft",
+            (connection) => connection.pullRequests.convertToDraft(1),
+          ],
+          [
+            "a draft marked ready",
+            (connection) => connection.pullRequests.markReady(1),
+          ],
+        );
       }
       for (const reason of reasons) {
         for (const [what, operation] of operations) {
@@ -1592,7 +1710,7 @@ export function runAdapterContract(
       // resource holding lists that span pages of their own.
       type Prepared = (
         platform: ContractPlatform,
-        connection: ConnectionWithLinkAdditions,
+        connection: ConnectionWithDrafts,
       ) => Promise<() => Promise<unknown>>;
       const reads: [name: string, paged: boolean, prepare: Prepared][] = [
         [
@@ -1881,6 +1999,33 @@ export function runAdapterContract(
             return () => issueTracker.subIssueLinkAdditions(number);
           },
         ]);
+      }
+      if (drafts) {
+        reads.push(
+          [
+            "convertToDraft",
+            false,
+            async (platform, { pullRequests }) => {
+              const number = platform.addPullRequest({
+                headBranch: "feature",
+                headCommit: head,
+              });
+              return () => pullRequests.convertToDraft(number);
+            },
+          ],
+          [
+            "markReady",
+            false,
+            async (platform, { pullRequests }) => {
+              const number = platform.addPullRequest({
+                headBranch: "feature",
+                headCommit: head,
+                draft: true,
+              });
+              return () => pullRequests.markReady(number);
+            },
+          ],
+        );
       }
       const every: Malformation[] = ["missingFields", "wrongTypes"];
       const pages: Malformation[] = [

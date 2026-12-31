@@ -24,8 +24,9 @@ import type {
   IssueTrackerWithLinkAdditions,
   Label,
   PlatformEvent,
-  PullRequest,
+  PullRequestWithDraft,
   PullRequests,
+  PullRequestsWithDrafts,
   ReleaseSource,
   SquashMerge,
   TransportRequest,
@@ -75,6 +76,11 @@ export interface ConnectionWithLinkAdditions extends ConnectionWithLabels {
   readonly issueTracker: IssueTrackerWithLinkAdditions;
 }
 
+/** A concrete connection that also reports and changes pull requests' draft state. */
+export interface ConnectionWithDrafts extends ConnectionWithLinkAdditions {
+  readonly pullRequests: PullRequestsWithDrafts;
+}
+
 /** What an adapter receives to build its ports. */
 export interface AdapterContext {
   repository: RepositoryIdentity;
@@ -86,7 +92,7 @@ export interface AdapterContext {
 
 export interface AdapterPorts {
   issueTracker: IssueTrackerWithLinkAdditions;
-  pullRequests: PullRequests;
+  pullRequests: PullRequestsWithDrafts;
   releaseSource: ReleaseSource;
   access: AccessWithPages;
 }
@@ -133,7 +139,7 @@ const headerValue =
 export function connect(
   repository: string | RepositoryIdentity,
   options: ConnectOptions = {},
-): ConnectionWithLinkAdditions {
+): ConnectionWithDrafts {
   const identity =
     typeof repository === "string"
       ? detectPlatform(repository)
@@ -146,7 +152,7 @@ export function createConnection(
   repository: RepositoryIdentity,
   adapter: PlatformAdapter,
   options: ConnectOptions,
-): ConnectionWithLinkAdditions {
+): ConnectionWithDrafts {
   const checked = checkOptions(options);
   const secrets = new Secrets();
   const context: AdapterContext = {
@@ -334,13 +340,14 @@ function guardIssueTracker(
 }
 
 function guardPullRequests(
-  port: PullRequests,
+  port: PullRequestsWithDrafts,
   { guard, account }: Layer,
-): PullRequests {
+): PullRequestsWithDrafts {
   const capabilities = offered(port.capabilities, capabilityFlags.pullRequests);
-  const pullFacts = (pull: PullRequest): PullRequest => ({
+  const pullFacts = (pull: PullRequestWithDraft): PullRequestWithDraft => ({
     ...pull,
     author: account(pull.author),
+    draft: capabilities.drafts ? pull.draft : null,
   });
   return Object.freeze({
     capabilities,
@@ -406,6 +413,18 @@ function guardPullRequests(
         checkText(title, "merge title");
         if (!isText(body)) reject("A merge body is a string.");
         return port.squashMerge(number, { expectedHead, title, body });
+      }),
+    convertToDraft: (number: number) =>
+      guard(async () => {
+        checkNumber(number, "pull request number");
+        if (!capabilities.drafts) unsupported("drafts");
+        await port.convertToDraft(number);
+      }),
+    markReady: (number: number) =>
+      guard(async () => {
+        checkNumber(number, "pull request number");
+        if (!capabilities.drafts) unsupported("drafts");
+        await port.markReady(number);
       }),
   });
 }

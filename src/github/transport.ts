@@ -96,7 +96,7 @@ export class GitHubTransport {
     return results;
   }
 
-  /** One GraphQL query, its data read in the response's scope; GraphQL errors reject with their platform error. */
+  /** One GraphQL query or mutation, its data read in the response's scope; GraphQL errors reject with their platform error. */
   async graphql<T>(
     query: string,
     variables: Json,

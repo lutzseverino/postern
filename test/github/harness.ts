@@ -4,7 +4,7 @@ import { connect } from "../../src/index.ts";
 import type {
   Account,
   ConnectOptions,
-  ConnectionWithLinkAdditions,
+  ConnectionWithDrafts,
 } from "../../src/index.ts";
 import type {
   AdapterHarness,
@@ -167,7 +167,7 @@ const malformations: Record<Malformation, Omit<Malformed, "status">> = {
 export type Opener = (
   remote: string,
   options: ConnectOptions,
-) => ConnectionWithLinkAdditions;
+) => ConnectionWithDrafts;
 
 /** A harness over the GitHub fake whose connections `open` makes, by default through `connect`. */
 export const harnessOver = (
@@ -374,6 +374,7 @@ export function startGitHub(open: Opener = connect): {
         reviews: [],
         threads: [],
         isMergeQueueEnabled: seed.mergeQueue ?? false,
+        isDraft: seed.draft ?? false,
         merge: null,
         labels: [],
         events: [],
@@ -475,6 +476,7 @@ export function startGitHub(open: Opener = connect): {
     },
     pullRequestState: (number) =>
       pull(number).state.toLowerCase() as "open" | "closed" | "merged",
+    pullRequestDraft: (number) => pull(number).isDraft,
     mergeOf(number) {
       const merge = pull(number).merge;
       return merge ? { title: merge.title, body: merge.message } : null;

@@ -6,7 +6,7 @@
 import type {
   Account,
   ConnectOptions,
-  ConnectionWithLinkAdditions,
+  ConnectionWithDrafts,
   Label,
   PlatformErrorReason,
   SubIssueLinkAddition,
@@ -46,6 +46,8 @@ export interface PullRequestSeed {
   /** Issue numbers in the connected repository the pull request closes when merged. */
   closes?: number[];
   mergeQueue?: boolean;
+  /** Only for platforms offering `drafts`. */
+  draft?: boolean;
 }
 
 export interface Failure {
@@ -134,7 +136,7 @@ export interface ContractPlatform {
       anonymous?: boolean;
       tokenFunction?: boolean;
     },
-  ): ConnectionWithLinkAdditions;
+  ): ConnectionWithDrafts;
   /** Makes the fake serve at most this many items per page. */
   pageSize(size: number): void;
   /** Serves these authenticated transport pages and returns the first page's request path. */
@@ -214,6 +216,7 @@ export interface ContractPlatform {
   commentBodies(issueOrPullRequest: number): string[];
   label(name: string): Label | undefined;
   pullRequestState(pullRequest: number): "open" | "closed" | "merged";
+  pullRequestDraft(pullRequest: number): boolean;
   /** The squash merge's title and body, or `null` when it is unmerged. */
   mergeOf(pullRequest: number): { title: string; body: string } | null;
 

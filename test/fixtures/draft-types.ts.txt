@@ -1,0 +1,41 @@
+// Draft state on normal inference and exported contracts, from the tarball.
+import {
+  connect,
+  type Connection,
+  type ConnectionWithDrafts,
+  type ConnectionWithLinkAdditions,
+  type PullRequest,
+  type PullRequestWithDraft,
+  type PullRequests,
+  type PullRequestsWithDrafts,
+} from "@lutzseverino/postern";
+
+const concrete = connect("https://github.com/octo/hello");
+export const one = concrete.pullRequests.pullRequest(1);
+export const byHead = concrete.pullRequests.byHeadBranch("feature");
+export const closing = concrete.pullRequests.closing(1);
+export const converted = concrete.pullRequests.convertToDraft(1);
+export const ready = concrete.pullRequests.markReady(1);
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Assert<T extends true> = T;
+export type OneResult = Assert<Equal<typeof one, Promise<PullRequestWithDraft>>>;
+export type ByHeadResult = Assert<Equal<typeof byHead, Promise<PullRequestWithDraft[]>>>;
+export type ClosingResult = Assert<Equal<typeof closing, Promise<PullRequestWithDraft[]>>>;
+export type ConvertedResult = Assert<Equal<typeof converted, Promise<void>>>;
+export type ReadyResult = Assert<Equal<typeof ready, Promise<void>>>;
+export type DraftFact = Assert<Equal<PullRequestWithDraft["draft"], boolean | null>>;
+
+// The enhanced values still satisfy the earlier contracts, which gain no member.
+export const connection: ConnectionWithDrafts = concrete;
+export const pulls: PullRequestsWithDrafts = concrete.pullRequests;
+export const earlierConnection: ConnectionWithLinkAdditions = concrete;
+export const legacyConnection: Connection = concrete;
+export const legacyPulls: PullRequests = concrete.pullRequests;
+export type LegacyPullsHaveNoAdditions = Assert<
+  Extract<keyof PullRequests, "convertToDraft" | "markReady"> extends never ? true : false
+>;
+export type LegacyPullHasNoDraft = Assert<
+  Extract<keyof PullRequest, "draft"> extends never ? true : false
+>;

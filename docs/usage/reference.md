@@ -28,16 +28,19 @@ any other path fails with `rejected`. Its options are:
 | `fetch`                | A `fetch`-compatible function. Defaults to the global `fetch`.                                                                                       |
 | `timeoutMs`            | The time one request may take, its retries included, before it fails with `unavailable`: whole milliseconds from 1 to 2147483647. Defaults to 30000. |
 
-`connect()` returns `ConnectionWithLinkAdditions`, with an
-`IssueTrackerWithLinkAdditions` and an `AccessWithPages`. The connection and
-tracker extend `ConnectionWithLabels` and `IssueTrackerWithLabels`, adding
-the required `subIssueLinkAdditions` operation without changing those older
-producer contracts. The 1.1 contracts require `issueEvent`, `labels` and
+`connect()` returns `ConnectionWithDrafts`, with an
+`IssueTrackerWithLinkAdditions`, a `PullRequestsWithDrafts` and an
+`AccessWithPages`. `ConnectionWithDrafts` extends
+`ConnectionWithLinkAdditions`, and `PullRequestsWithDrafts` extends
+`PullRequests`, adding the `draft` field and the operations that change it.
+`ConnectionWithLinkAdditions` and its tracker extend `ConnectionWithLabels`
+and `IssueTrackerWithLabels`, adding the required `subIssueLinkAdditions`
+operation. None of these additions changes an older producer contract. The 1.1 contracts require `issueEvent`, `labels` and
 `updateLabel` on the tracker, and `requestPages` on Access. Concrete adapters
 and contract harnesses also require these stronger contracts.
 
-The named `Connection`, `IssueTracker` and `Access` contracts retain their
-published 1.0.0 members and signatures. Existing implementations and test
+The named `Connection`, `IssueTracker`, `PullRequests` and `Access` contracts
+retain their published 1.0.0 members and signatures. Existing implementations and test
 doubles need none of the additions. Enhanced ports and connections remain
 assignable to their legacy counterparts. An explicit legacy annotation exposes
 only that 1.0.0 surface; keep inference or name an additive contract when
@@ -115,6 +118,7 @@ exported `capabilityFlags` lists every flag per port.
 | `issueTracker`  | `botMarking`            | Accounts on every port report `bot` as a boolean; otherwise it is `null`. |
 | `pullRequests`  | `closingReferences`     | `closing` lists the pull requests that close an issue.                    |
 | `pullRequests`  | `reviewCommits`         | Reviews report the commit they reviewed; otherwise `commit` is `null`.    |
+| `pullRequests`  | `drafts`                | Pull requests report `draft`, otherwise `null`, and it can be changed.    |
 | `releaseSource` | `drafts`                | Releases report `draft`; otherwise it is `null`.                          |
 | `releaseSource` | `prereleases`           | Releases report `prerelease`; otherwise it is `null`.                     |
 
@@ -280,6 +284,8 @@ connection has used is redacted from the result, as on other operations.
 | `mergesThroughQueue(number)`                         | Whether merging goes through a merge queue.                                       |
 | `comment(number, body)`                              | The created comment.                                                              |
 | `squashMerge(number, { expectedHead, title, body })` | The merge commit's SHA; `conflict` when the head is no longer `expectedHead`.     |
+| `convertToDraft(number)`                             | Makes the pull request a draft; needs `drafts`.                                   |
+| `markReady(number)`                                  | Marks a draft ready for review; needs `drafts`.                                   |
 
 Where pull requests share the issue number space, as on GitHub, `comment`
 posts on whatever item has the number, an issue included, without a request
@@ -287,9 +293,27 @@ to check which; a caller that means a pull request passes only pull request
 numbers.
 
 A pull request is `{ repository, number, id, nodeId, url, state, title, body,
-author, createdAt, headBranch, headCommit, baseBranch, crossRepository }`,
-with `state` `open`, `closed` or `merged`. Review states, check statuses and
-conclusions are the platform's own words.
+author, createdAt, headBranch, headCommit, baseBranch, crossRepository,
+draft }`, with `state` `open`, `closed` or `merged`. Review states, check
+statuses and conclusions are the platform's own words.
+
+#### Draft state
+
+`draft` says whether a pull request is a draft, on every operation that
+returns one. `convertToDraft` and `markReady` change it and resolve without a
+value. A pull request already in the wanted state is left alone, so either
+can be repeated. An absent pull request fails with `notFound`, and a change
+the platform refuses fails with the platform's reason, such as `forbidden`.
+Without the `drafts` flag, `draft` is `null` and both operations fail with
+`unsupported`.
+
+```js
+const pulls = repository.pullRequests;
+if (pulls.capabilities.drafts) {
+  await pulls.convertToDraft(42);
+  console.log((await pulls.pullRequest(42)).draft); // true
+}
+```
 
 ### `releaseSource`
 
@@ -389,8 +413,9 @@ read twice. This applies to every list, and to the lists an issue holds.
 
 The GitHub adapter serves `github.com` repositories and offers every flag.
 
-- Issue reads, `subIssueLinkAdditions`, `byHeadBranch`, `closing`, `pullRequest`, `reviewThreads` and
-  `mergesThroughQueue` use GitHub's GraphQL API, which GitHub serves only to
+- Issue reads, `subIssueLinkAdditions`, `byHeadBranch`, `closing`,
+  `pullRequest`, `reviewThreads`, `mergesThroughQueue`, `convertToDraft` and
+  `markReady` use GitHub's GraphQL API, which GitHub serves only to
   authenticated callers, so on an anonymous connection they fail with
   `unauthenticated`. Label changes, comments, reviews, checks, releases, tags,
   roles and `viewer` use the REST API and work anonymously where GitHub
@@ -460,6 +485,10 @@ The GitHub adapter serves `github.com` repositories and offers every flag.
   GitHub's Issues API would close a pull request; GitHub offers no issue write
   conditional on what the number names, so an issue converted into a pull
   request between the read and the write is still closed.
+- `convertToDraft` and `markReady` read the pull request's node ID and draft
+  state first, because GitHub's mutations take that ID, and send no mutation
+  when the state already holds. An answer that does not show the wanted state
+  fails with `invalidResponse`.
 - `tagCommit` follows at most 1,000 tag objects in one chain, one request each,
   and fails with `invalidResponse` past that.
 - Requests use REST API version `2022-11-28`.

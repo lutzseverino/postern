@@ -25,6 +25,7 @@ The package has no runtime dependencies. Its runtime is one self-contained ESM f
 - Reads label changes and comments, and writes labels, comments and issue state.
 - Lists repository labels and updates their names, colors and descriptions.
 - Reads pull requests, reviews, review threads and checks, and squash-merges against an expected head.
+- Reports whether a pull request is a draft, converts it to one and marks it ready.
 - Lists releases and resolves tags to commits.
 - Reports the authenticated account and repository roles, and sends other API requests authenticated.
 - Reads every API page with `access.requestPages` and reports failures with their status and redacted platform message.
@@ -63,7 +64,7 @@ A connection exposes `issueTracker`, `pullRequests`, `releaseSource` and `access
 | Port            | Flags                                                                                               |
 | --------------- | --------------------------------------------------------------------------------------------------- |
 | `issueTracker`  | `nativeParent`, `nativeBlockers`, `bodyEditTime`, `linkTime`, `subIssueLinkAdditions`, `botMarking` |
-| `pullRequests`  | `closingReferences`, `reviewCommits`                                                                |
+| `pullRequests`  | `closingReferences`, `reviewCommits`, `drafts`                                                      |
 | `releaseSource` | `drafts`, `prereleases`                                                                             |
 | `access`        | none                                                                                                |
 

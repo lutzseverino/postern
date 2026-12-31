@@ -48,13 +48,18 @@ type LegacyTrackerShape = {
   [K in keyof IssueTracker]: K extends "capabilities"
     ? Omit<IssueTracker[K], "subIssueLinkAdditions"> : IssueTracker[K];
 };
+type LegacyPullRequestsShape = {
+  [K in keyof PullRequests]: K extends "capabilities"
+    ? Omit<PullRequests[K], "drafts"> : PullRequests[K];
+};
 type LegacyConnectionShape = {
-  [K in keyof Connection]: K extends "issueTracker" ? LegacyTrackerShape : Connection[K];
+  [K in keyof Connection]: K extends "issueTracker" ? LegacyTrackerShape
+    : K extends "pullRequests" ? LegacyPullRequestsShape : Connection[K];
 };
 export type TrackerMatchesPublished = Assert<Equal<LegacyTrackerShape, Published.IssueTracker>>;
 export type AccessMatchesPublished = Assert<Equal<Access, Published.Access>>;
 export type ConnectionMatchesPublished = Assert<Equal<LegacyConnectionShape, Published.Connection>>;
-export type PullRequestsMatchesPublished = Assert<Equal<PullRequests, Published.PullRequests>>;
+export type PullRequestsMatchesPublished = Assert<Equal<LegacyPullRequestsShape, Published.PullRequests>>;
 export type ReleaseSourceMatchesPublished = Assert<Equal<ReleaseSource, Published.ReleaseSource>>;
 export type LegacyTrackerHasNoAdditions = Assert<
   Extract<keyof IssueTracker, "issueEvent" | "labels" | "updateLabel"> extends never ? true : false

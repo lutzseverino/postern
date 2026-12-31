@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Pull requests report `draft`, whether they are drafts, from `pullRequest`,
+  `byHeadBranch` and `closing`. `convertToDraft(number)` and
+  `markReady(number)` change it, and send no write when the state already
+  holds. The new `drafts` flag on the pull request port says whether the
+  platform offers this; without it, `draft` is `null` and both operations fail
+  with `unsupported`. On GitHub, a refused change keeps its reason, such as
+  `forbidden`.
+- The compatible `ConnectionWithDrafts`, `PullRequestsWithDrafts` and
+  `PullRequestWithDraft` interfaces are added, and `connect()` returns the
+  first. Existing contracts keep their members, so no migration is needed.
+
 ## 1.4.0
 
 Postern now retries short GitHub outages when reading. Nothing changes for

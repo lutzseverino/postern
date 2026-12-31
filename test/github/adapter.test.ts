@@ -1356,6 +1356,108 @@ describe("GitHub issue numbers", () => {
   });
 });
 
+describe("GitHub draft state", () => {
+  const seed = { headBranch: "feature", headCommit: "a".repeat(40) };
+  const operations = [
+    ["convertToDraft", false, "convertPullRequestToDraft"],
+    ["markReady", true, "markPullRequestReadyForReview"],
+  ] as const;
+
+  for (const [operation, draft, mutation] of operations) {
+    const start = (current: boolean) => {
+      const { platform, fake } = startGitHub();
+      const number = platform.addPullRequest({ ...seed, draft: current });
+      const { pullRequests } = platform.connect();
+      return { fake, number, run: pullRequests[operation] };
+    };
+
+    it(`${operation} sends ${mutation} with the pull request's node ID`, async () => {
+      const { fake, number, run } = start(draft);
+      await run(number);
+      assert.equal(fake.requests.length, 2);
+      const { query, variables } = fake.requests[1]!.body as {
+        query: string;
+        variables: unknown;
+      };
+      assert.match(query, new RegExp(`\\b${mutation}\\(`));
+      assert.deepEqual(variables, {
+        id: fake.pullRequests.get(`${path}#${number}`)?.nodeId,
+      });
+    });
+
+    it(`${operation} sends no write when the state already holds`, async () => {
+      const { fake, number, run } = start(!draft);
+      await run(number);
+      assert.equal(fake.requests.length, 1);
+    });
+
+    it(`${operation} maps a GraphQL refusal of its write to forbidden`, async () => {
+      const { fake, number, run } = start(draft);
+      const message = "Resource not accessible by personal access token";
+      fake.malformNext(
+        {
+          status: 200,
+          body: () => ({
+            data: { change: null },
+            errors: [{ type: "FORBIDDEN", message }],
+          }),
+        },
+        1,
+      );
+      await assert.rejects(
+        run(number),
+        failure("forbidden", (error) => {
+          assert.equal(error.status, 200);
+          assert.equal(error.platformMessage, message);
+        }),
+      );
+    });
+
+    for (const [name, change] of [
+      ["leaves the state as it was", { pullRequest: { isDraft: draft } }],
+      ["does not state it", { pullRequest: {} }],
+      ["names no pull request", { pullRequest: null }],
+      ["is empty", null],
+    ] as const) {
+      it(`${operation} fails with invalidResponse and the status when the answer ${name}`, async () => {
+        const { fake, number, run } = start(draft);
+        fake.malformNext(
+          { status: 200, body: () => ({ data: { change } }) },
+          1,
+        );
+        await assert.rejects(
+          run(number),
+          failure("invalidResponse", (error) =>
+            assert.equal(error.status, 200),
+          ),
+        );
+      });
+    }
+
+    it(`${operation} sends its write once when it fails unavailable`, async () => {
+      const { fake, number, run } = start(draft);
+      fake.malformNext(
+        { status: 502, body: () => ({ message: "Server Error" }) },
+        1,
+      );
+      await assert.rejects(
+        withoutWaits(() => run(number)),
+        failure("unavailable"),
+      );
+      assert.equal(fake.requests.length, 2);
+    });
+  }
+
+  it("needs a credential", async () => {
+    const { platform } = startGitHub();
+    const number = platform.addPullRequest(seed);
+    await assert.rejects(
+      platform.connect({ anonymous: true }).pullRequests.convertToDraft(number),
+      failure("unauthenticated"),
+    );
+  });
+});
+
 describe("GitHub numeric IDs", () => {
   const pullNode = (fullDatabaseId: unknown) => ({
     number: 3,
@@ -1372,6 +1474,7 @@ describe("GitHub numeric IDs", () => {
     headRefOid: "a".repeat(40),
     baseRefName: "main",
     isCrossRepository: false,
+    isDraft: false,
     repository: { nameWithOwner: path },
   });
 
@@ -1414,6 +1517,7 @@ describe("GitHub numeric IDs", () => {
       reviews: [],
       threads: [],
       isMergeQueueEnabled: false,
+      isDraft: false,
       merge: null,
       labels: [],
       events: [],

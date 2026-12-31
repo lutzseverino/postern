@@ -49,6 +49,7 @@ export interface FakePullRequest {
   reviews: Json[];
   threads: Json[];
   isMergeQueueEnabled: boolean;
+  isDraft: boolean;
   merge: { title: string; message: string; sha: string } | null;
   /** A pull request shares an issue's labels and label events. */
   labels: string[];
@@ -440,7 +441,7 @@ export class GitHubFake {
   }
 
   #graphql({ query, variables }: { query: string; variables: Json }): Response {
-    const operation = /query (\w+)/.exec(query)?.[1];
+    const operation = /(?:query|mutation) (\w+)/.exec(query)?.[1];
     const repository = `${variables.owner}/${variables.name}`;
     const known =
       variables.owner === undefined || repository === this.repository;
@@ -577,6 +578,7 @@ export class GitHubFake {
         });
       }
       case "PosternPullRequest":
+      case "PosternDraftState":
       case "PosternMergeQueue":
       case "PosternReviewThreads": {
         const pull = this.pullRequests.get(
@@ -586,17 +588,39 @@ export class GitHubFake {
         const node =
           operation === "PosternPullRequest"
             ? this.#pullNode(pull)
-            : operation === "PosternMergeQueue"
-              ? { isMergeQueueEnabled: pull.isMergeQueueEnabled }
-              : {
-                  reviewThreads: connection(
-                    pull.threads,
-                    100,
-                    variables.after,
-                    (thread) => thread,
-                  ),
-                };
+            : operation === "PosternDraftState"
+              ? { id: pull.nodeId, isDraft: pull.isDraft }
+              : operation === "PosternMergeQueue"
+                ? { isMergeQueueEnabled: pull.isMergeQueueEnabled }
+                : {
+                    reviewThreads: connection(
+                      pull.threads,
+                      100,
+                      variables.after,
+                      (thread) => thread,
+                    ),
+                  };
         return json(200, { data: { repository: { pullRequest: node } } });
+      }
+      case "PosternConvertToDraft":
+      case "PosternMarkReady": {
+        const pull = [...this.pullRequests.values()].find(
+          (candidate) => candidate.nodeId === variables.id,
+        );
+        if (!pull)
+          return json(200, {
+            data: { change: null },
+            errors: [
+              {
+                type: "NOT_FOUND",
+                message: `Could not resolve to a node with the global id of '${variables.id}'.`,
+              },
+            ],
+          });
+        pull.isDraft = operation === "PosternConvertToDraft";
+        return json(200, {
+          data: { change: { pullRequest: { isDraft: pull.isDraft } } },
+        });
       }
       default:
         return json(200, {
@@ -662,6 +686,7 @@ export class GitHubFake {
       headRefOid: pull.headRefOid,
       baseRefName: pull.baseRefName,
       isCrossRepository: pull.isCrossRepository,
+      isDraft: pull.isDraft,
       repository: { nameWithOwner: pull.repository },
     };
   }

@@ -91,14 +91,16 @@ GitHub adapter offers that these adapters would leave absent are named.
   review conversations, commit statuses for checks, and squash merges with a
   title, message and expected head commit are available. There are no closing
   references, so `closingReferences` is absent, and no merge queue, so
-  `mergesThroughQueue` reports `false`.
+  `mergesThroughQueue` reports `false`. Drafts are marked by a title prefix,
+  so `drafts` is offered and a change of draft state edits the title.
 - **GitLab Free:** merge requests by source branch, with cross-project
   sources. `closed_by` lists the merge requests that close an issue, so
   `closingReferences` is offered. Reviewer states and approvals carry no
   commit, so `reviewCommits` is absent. Resolvable discussions give threads
   and commit statuses give checks. Merge trains need a paid tier, so
   `mergesThroughQueue` reports `false`. Squash merges check the expected head
-  `sha`, joining title and body into the one squash message.
+  `sha`, joining title and body into the one squash message. Drafts are
+  marked by a title prefix, as on Forgejo, so `drafts` is offered.
 
 ### `ReleaseSource`
 

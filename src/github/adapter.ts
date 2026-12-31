@@ -19,8 +19,8 @@ import type {
   IssueTrackerWithLinkAdditions,
   Label,
   LabelChange,
-  PullRequest,
-  PullRequests,
+  PullRequestWithDraft,
+  PullRequestsWithDrafts,
   Release,
   ReleaseSource,
   Review,
@@ -440,7 +440,7 @@ function mapLabel(value: unknown): Label {
 const pullRequestFields = `
   number fullDatabaseId id url state title body createdAt
   author { __typename login }
-  headRefName headRefOid baseRefName isCrossRepository
+  headRefName headRefOid baseRefName isCrossRepository isDraft
   repository { nameWithOwner }`;
 
 const byHeadQuery = `query PosternPullRequestsByHead($owner: String!, $name: String!, $branch: String!, $after: String) {
@@ -482,11 +482,23 @@ const mergeQueueQuery = `query PosternMergeQueue($owner: String!, $name: String!
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { isMergeQueueEnabled } }
 }`;
 
+const draftStateQuery = `query PosternDraftState($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id isDraft } }
+}`;
+
+const convertToDraftMutation = `mutation PosternConvertToDraft($id: ID!) {
+  change: convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } }
+}`;
+
+const markReadyMutation = `mutation PosternMarkReady($id: ID!) {
+  change: markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } }
+}`;
+
 function pullRequests(
   transport: GitHubTransport,
   repo: string,
   coordinates: Json,
-): PullRequests {
+): PullRequestsWithDrafts {
   const readPullRequest = <T>(
     query: string,
     number: number,
@@ -500,8 +512,32 @@ function pullRequests(
         ),
       ),
     );
+  // GitHub changes draft state only through GraphQL, by node ID, so the pull
+  // request is read first, and one already in the wanted state is left alone.
+  const setDraft = async (number: number, draft: boolean): Promise<void> => {
+    const current = await readPullRequest(draftStateQuery, number, (node) => ({
+      id: word(node.id),
+      draft: boolean(node.isDraft),
+    }));
+    if (current.draft === draft) return;
+    await transport.graphql(
+      draft ? convertToDraftMutation : markReadyMutation,
+      { id: current.id },
+      (data) => {
+        const changed = object(object(data.change).pullRequest);
+        if (boolean(changed.isDraft) !== draft)
+          throw invalid(
+            "GitHub answered the draft change without changing the draft state.",
+          );
+      },
+    );
+  };
   return {
-    capabilities: { closingReferences: true, reviewCommits: true },
+    capabilities: {
+      closingReferences: true,
+      reviewCommits: true,
+      drafts: true,
+    },
     async byHeadBranch(branch) {
       return transport.graphqlPages(
         byHeadQuery,
@@ -634,10 +670,16 @@ function pullRequests(
         },
       );
     },
+    async convertToDraft(number) {
+      await setDraft(number, true);
+    },
+    async markReady(number) {
+      await setDraft(number, false);
+    },
   };
 }
 
-function mapPullRequest(value: unknown): PullRequest {
+function mapPullRequest(value: unknown): PullRequestWithDraft {
   const node = object(value);
   return {
     repository: repositoryPath(object(node.repository).nameWithOwner),
@@ -654,6 +696,7 @@ function mapPullRequest(value: unknown): PullRequest {
     headCommit: sha(node.headRefOid),
     baseBranch: word(node.baseRefName),
     crossRepository: boolean(node.isCrossRepository),
+    draft: boolean(node.isDraft),
   };
 }
 

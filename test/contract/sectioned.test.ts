@@ -97,6 +97,8 @@ function sectionedAdapter(issues: Map<number, StoredIssue>) {
         mergesThroughQueue: unused,
         comment: unused,
         squashMerge: unused,
+        convertToDraft: unused,
+        markReady: unused,
       },
       releaseSource: { capabilities: {}, releases: unused, tagCommit: unused },
       access: {
@@ -173,6 +175,7 @@ const sectionedHarness: AdapterHarness = {
       commentBodies: unused,
       label: unused,
       pullRequestState: unused,
+      pullRequestDraft: unused,
       mergeOf: unused,
       failNext: unused,
       malformNext: unused,

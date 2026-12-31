@@ -206,6 +206,12 @@ export interface PullRequest {
   crossRepository: boolean;
 }
 
+/** A pull request that also reports its draft state. */
+export interface PullRequestWithDraft extends PullRequest {
+  /** Whether the pull request is a draft; `null` without `drafts`. */
+  draft: boolean | null;
+}
+
 export interface Review {
   id: number;
   author: Account | null;
@@ -251,6 +257,8 @@ export interface PullRequestsCapabilities {
   readonly closingReferences?: true;
   /** Reviews report the commit they reviewed. */
   readonly reviewCommits?: true;
+  /** Pull requests report whether they are drafts, and can be changed to and from one. */
+  readonly drafts?: true;
 }
 
 export interface PullRequests {
@@ -274,6 +282,17 @@ export interface PullRequests {
   comment(number: number, body: string): Promise<Comment>;
   /** Squash-merges with an explicit title and body, returning the merge commit's SHA. */
   squashMerge(number: number, merge: SquashMerge): Promise<string>;
+}
+
+/** An additive pull request contract that reports and changes draft state. */
+export interface PullRequestsWithDrafts extends PullRequests {
+  byHeadBranch(branch: string): Promise<PullRequestWithDraft[]>;
+  closing(issueNumber: number): Promise<PullRequestWithDraft[]>;
+  pullRequest(number: number): Promise<PullRequestWithDraft>;
+  /** Makes the pull request a draft; writes nothing when it is one. Needs `drafts`. */
+  convertToDraft(number: number): Promise<void>;
+  /** Marks a draft ready for review; writes nothing when it is no draft. Needs `drafts`. */
+  markReady(number: number): Promise<void>;
 }
 
 export interface Release {
@@ -370,7 +389,11 @@ export const capabilityFlags = Object.freeze({
     "subIssueLinkAdditions",
     "botMarking",
   ] as const),
-  pullRequests: Object.freeze(["closingReferences", "reviewCommits"] as const),
+  pullRequests: Object.freeze([
+    "closingReferences",
+    "reviewCommits",
+    "drafts",
+  ] as const),
   releaseSource: Object.freeze(["drafts", "prereleases"] as const),
   access: Object.freeze([] as const),
 });

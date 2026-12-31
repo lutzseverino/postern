@@ -71,7 +71,23 @@ function doubleAdapter(
         closing: async () => {
           throw new Error("the adapter must not be called without its flag");
         },
-        pullRequest: unexpected,
+        pullRequest: async (number) => ({
+          repository: "octo/hello",
+          number,
+          id: 90,
+          nodeId: null,
+          url: "https://example.test/9",
+          state: "open",
+          title: "Nine",
+          body: "",
+          author: null,
+          createdAt: "2026-01-01T00:00:00Z",
+          headBranch: "feature",
+          headCommit: "abc",
+          baseBranch: "main",
+          crossRepository: false,
+          draft: false,
+        }),
         reviews: async () => [
           {
             id: 1,
@@ -87,6 +103,8 @@ function doubleAdapter(
         mergesThroughQueue: unexpected,
         comment: unexpected,
         squashMerge: unexpected,
+        convertToDraft: unexpected,
+        markReady: unexpected,
       },
       releaseSource: {
         capabilities: {},
@@ -392,6 +410,7 @@ describe("the shared port layer", () => {
     assert.deepEqual(issue.author, { login: "mona", bot: null });
     const [review] = await connection.pullRequests.reviews(1);
     assert.equal(review?.commit, null);
+    assert.equal((await connection.pullRequests.pullRequest(9)).draft, null);
     const [release] = await connection.releaseSource.releases();
     assert.equal(release?.draft, null);
     assert.equal(release?.prerelease, null);
@@ -427,6 +446,14 @@ describe("the shared port layer", () => {
     const connection = createConnection(repository, doubleAdapter({}), {});
     await assert.rejects(
       connection.pullRequests.closing(7),
+      isReason("unsupported"),
+    );
+    await assert.rejects(
+      connection.pullRequests.convertToDraft(9),
+      isReason("unsupported"),
+    );
+    await assert.rejects(
+      connection.pullRequests.markReady(9),
       isReason("unsupported"),
     );
   });
@@ -1182,6 +1209,8 @@ describe("reading what callers pass", () => {
         ["reviewThreads", () => pulls.reviewThreads(value())],
         ["checks", () => pulls.checks(value())],
         ["mergesThroughQueue", () => pulls.mergesThroughQueue(value())],
+        ["convertToDraft", () => pulls.convertToDraft(value())],
+        ["markReady", () => pulls.markReady(value())],
         ["comment number", () => pulls.comment(value(), "x")],
         ["comment body", () => pulls.comment(1, value())],
         [

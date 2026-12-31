@@ -2,6 +2,7 @@ export { connect } from "./connection.ts";
 export type {
   ConnectOptions,
   Connection,
+  ConnectionWithDrafts,
   ConnectionWithLabels,
   ConnectionWithLinkAdditions,
   RelationshipSections,
@@ -33,8 +34,10 @@ export type {
   PlatformEvent,
   PullRequest,
   PullRequestState,
+  PullRequestWithDraft,
   PullRequests,
   PullRequestsCapabilities,
+  PullRequestsWithDrafts,
   Release,
   ReleaseSource,
   ReleaseSourceCapabilities,

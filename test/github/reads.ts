@@ -1,12 +1,12 @@
 // Reads over the GitHub fake that each seed what they read and return the
 // call, so a test can change the fake's response before making it.
 
-import type { ConnectionWithLinkAdditions } from "../../src/index.ts";
+import type { ConnectionWithDrafts } from "../../src/index.ts";
 import type { ContractPlatform } from "../contract/harness.ts";
 
 export type Read = (
   platform: ContractPlatform,
-  connection: ConnectionWithLinkAdditions,
+  connection: ConnectionWithDrafts,
 ) => () => Promise<unknown>;
 
 export const head = "a".repeat(40);
@@ -139,6 +139,21 @@ export const reads = {
         title: "t",
         body: "b",
       });
+  },
+  convertToDraft: (platform, { pullRequests }) => {
+    const number = platform.addPullRequest({
+      headBranch: "feature",
+      headCommit: head,
+    });
+    return () => pullRequests.convertToDraft(number);
+  },
+  markReady: (platform, { pullRequests }) => {
+    const number = platform.addPullRequest({
+      headBranch: "feature",
+      headCommit: head,
+      draft: true,
+    });
+    return () => pullRequests.markReady(number);
   },
   releases: (platform, { releaseSource }) => {
     platform.addRelease({
