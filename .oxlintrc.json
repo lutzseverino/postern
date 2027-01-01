@@ -5,7 +5,6 @@
   },
   "ignorePatterns": [
     "vendor/**",
-    ".repo-standards/**",
     ".agents/skills/**",
     ".claude/skills/**",
     "scripts/issue-contract-cutoff.mjs",

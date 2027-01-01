@@ -7,11 +7,10 @@ This guide describes how to set up and validate changes to Postern.
 Use stable Node.js 24 or 26 with pnpm 11.28.8, Git 2.18.0 or newer, and
 GitHub CLI 2.57.0 or newer for authenticated GitHub operations. Clone the
 repository and work on a branch. In a fresh checkout, install the development
-dependencies and the pinned support runtime:
+dependencies:
 
 ```sh
 pnpm install --frozen-lockfile
-npm ci --prefix .repo-standards/runtime
 ```
 
 Local development uses pnpm's platform defaults for its content store. If
@@ -25,18 +24,17 @@ pnpm install --frozen-lockfile
 ```
 
 pnpm 11 reads `pnpm_config_store_dir`; it ignores `npm_config_store_dir` and
-non-authentication settings in `.npmrc`. The factory toolchain image sets this
-variable to `/home/agent/.local/share/pnpm/store` for the runtime agent user.
+non-authentication settings in `.npmrc`.
 When the checkout and store are on separate filesystems, pnpm copies packages
 instead of hard-linking them. Existing root `.pnpm-store/` directories are
 ignored by Git and can stay in place; no cache deletion or migration is needed.
 
-Before requesting review, validate the package, run the
-installed support checks, and check the whole change for whitespace errors:
+Before requesting review, validate the package, check documentation links
+and indexes, and check the whole change for whitespace errors:
 
 ```sh
 pnpm validate
-.repo-standards/runtime/node_modules/.bin/repo-standards check
+node operations/repo-canon.mjs check
 git diff --check origin/main...HEAD
 ```
 
@@ -64,19 +62,6 @@ POSTERN_PROPERTY_SEED=random POSTERN_PROPERTY_RUNS=1000 node --test "test/proper
 ```
 
 A failing case names its seed and case number. Rerun it with that seed.
-
-For an adoption or update, also verify that the pinned CLI's `status` reports
-the run ready to commit. Use its `adopt` command to continue incomplete work.
-
-When changing the factory toolchain image or its workflow, validate the image
-with Docker:
-
-```sh
-docker build - < .scriptorium/Dockerfile
-```
-
-The factory adds Git, GitHub CLI, and its agent layer to that toolchain image.
-The pull-request sandbox-image workflow also builds changed images.
 
 ## Index
 
